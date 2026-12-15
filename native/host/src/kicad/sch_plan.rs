@@ -11,6 +11,37 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 const BLOCK_KEYS: [&str; 6] = ["parts", "wires", "power", "labels", "nc", "flags"];
+/// What a plan and each of its parts may say (references/plan-format.md); a key that is none of these is refused by name, never
+/// dropped. `path` is the schematic the plan was written for; a block's `box`, a note's `text`/`at` and top-level content are the
+/// older form's.
+const PLAN_KEYS: &[&str] = &["paper", "title", "rev", "company", "date", "comments", "blocks", "rows", "netclasses", "notes", "legend", "path", "parts", "wires", "power", "labels", "nc", "flags"];
+const BLOCK_ALL: &[&str] = &["title", "color", "parts", "wires", "power", "labels", "nc", "flags", "box"];
+const PART_KEYS: &[&str] = &["ref", "lib", "value", "at", "rot", "unit", "fp", "footprint", "mpn", "fields", "text"];
+const POWER_KEYS: &[&str] = &["pin", "at", "net", "stub", "dir", "drop", "symbol"];
+const LABEL_KEYS: &[&str] = &["pin", "at", "net", "stub", "dir", "global"];
+const NETCLASS_KEYS: &[&str] = &["name", "color", "nets"];
+const NOTE_KEYS: &[&str] = &["text", "at", "size", "bold", "color"];
+/// The keys of `v` (an object) that are not in `allowed`, each as an error naming where it is and what may be there.
+fn unknown(v: &Value, allowed: &[&str], what: &str, out: &mut Vec<String>) {
+    for k in v.as_object().into_iter().flatten().map(|(k, _)| k).filter(|k| !allowed.contains(&k.as_str())) { out.push(format!("{what}: no key `{k}` (it takes {})", allowed.join(", "))) }
+}
+/// Every key of a plan that the plan format does not have: its top level, blocks, parts, power and label entries, net classes, notes.
+pub fn unknown_keys(d: &Value) -> Vec<String> {
+    let mut out = vec![];
+    unknown(d, PLAN_KEYS, "plan", &mut out);
+    let content = |b: &Value, at: &str, out: &mut Vec<String>| {
+        for (i, q) in b["parts"].as_array().into_iter().flatten().enumerate() { unknown(q, PART_KEYS, &format!("{at}parts[{i}]{}", q["ref"].as_str().map(|r| format!(" ({r})")).unwrap_or_default()), out) }
+        for (k, keys) in [("power", POWER_KEYS), ("labels", LABEL_KEYS)] { for e in entries(&b[k]) { unknown(&e, keys, &format!("{at}{k} {}", e["net"].as_str().or(e["pin"].as_str()).unwrap_or("entry")), out) } }
+    };
+    content(d, "", &mut out);
+    for (i, b) in d["blocks"].as_array().into_iter().flatten().enumerate() {
+        let at = b["title"].as_str().map(|t| format!("block \"{t}\"")).unwrap_or_else(|| format!("blocks[{i}]"));
+        unknown(b, BLOCK_ALL, &at, &mut out); content(b, &format!("{at} "), &mut out);
+    }
+    for (i, n) in d["netclasses"].as_array().into_iter().flatten().enumerate() { unknown(n, NETCLASS_KEYS, &format!("netclasses[{i}]"), &mut out) }
+    for (i, n) in d["notes"].as_array().into_iter().flatten().enumerate() { unknown(n, NOTE_KEYS, &format!("notes[{i}]"), &mut out) }
+    out
+}
 /// Units between a block's content and its border (the title sits in the top pad), between blocks, and kept free along the sheet edge.
 const PAD_L: i64 = 4; const PAD_R: i64 = 4; const PAD_T: i64 = 7; const PAD_B: i64 = 4;
 const GAP: i64 = 4;
@@ -194,7 +225,7 @@ impl<'l> Plan<'l> {
         let mut p = Plan { libs, d: data.clone(), m: Model::default(), errors: vec![], local: vec![], legend: vec![], fit: None, rows: Value::Null, paper: String::new(),
             parts: BTreeMap::new(), field_ops: vec![], powers: vec![], flags: vec![], blocks: vec![], polys: vec![], stub_ends: vec![] };
         if !data.is_object() { p.errors.push("a plan is a JSON object".into()); return p }
-        if !sub { p.expand_blocks() }
+        if !sub { p.errors.extend(unknown_keys(data)); p.expand_blocks() }
         p.paper = p.d["paper"].as_str().unwrap_or("A3").to_string();
         p.m.page = if sub { (5000.0, 5000.0) } else { paper_mm(&p.paper).unwrap_or((420.0, 297.0)) };
         p.m.name = "plan".into();

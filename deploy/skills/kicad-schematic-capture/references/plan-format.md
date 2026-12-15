@@ -2,7 +2,7 @@
 
 Everything is in **whole units of 1.27 mm (50 mil)**; x grows right, y grows **down**. `kicad_edit` `{pins: "Lib:Symbol"}` answers pin offsets in the same units, so a pin sits at `part.at + offset`.
 
-The plan is given inline as `{plan_check: {plan: {...}}}` / `{plan_apply: {plan: {...}}}`, or as the absolute path of a `.json` file (`{plan: "/abs/plan.json"}`); the schematic is the call's `path`.
+The plan is given inline as `{plan_check: {plan: {...}}}` / `{plan_apply: {plan: {...}}}`, or as the absolute path of a `.json` file (`{plan: "/abs/plan.json"}`); the schematic is the call's `path`. A key the format does not have (in the op, the plan, a block, a part or an entry) is refused by name, never ignored.
 
 ## Top level
 

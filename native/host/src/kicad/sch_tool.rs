@@ -41,6 +41,20 @@ pub fn load_expect(v: &Value) -> Result<Option<Vec<(String, Vec<String>)>>, Stri
     }
 }
 
+/// What `plan_check` and `plan_apply` take besides the plan.
+const CHECK_ARGS: &[&str] = &["plan", "expect", "partial", "max", "layout", "nets"];
+const APPLY_ARGS: &[&str] = &["plan", "expect", "force", "clear"];
+/// The plan of a `plan_check` / `plan_apply` op: `plan` (inline, or its file), or the op itself without the op's own keys. A key the op
+/// does not take is refused by name, never dropped.
+fn plan_of(v: &Value, verb: &str, args: &[&str]) -> Result<Value, String> {
+    if v["plan"].is_null() { let mut d = load_plan(v)?; if let Some(o) = d.as_object_mut() { o.retain(|k, _| !args.contains(&k.as_str())) } return Ok(d) }
+    if let Some(k) = v.as_object().into_iter().flatten().map(|(k, _)| k).find(|k| !args.contains(&k.as_str())) {
+        let hint = if k == "sheet" { ": the sheet drawn on is the one whose file is the call's path (a sub-sheet's .kicad_sch for a sub-sheet)" } else { "" };
+        return Err(format!("{verb} has no `{k}`{hint}; it takes {}. Nothing was changed", args.join(", ")))
+    }
+    load_plan(&v["plan"])
+}
+
 /// The plan's findings, in the plan's own units (block-local where the blocks carry their content).
 fn plan_report(plan: &Plan, f: &[au::Finding], max: usize) -> Value {
     let f: Vec<au::Finding> = f.iter().map(|x| au::Finding { message: sp::to_units(&x.message, plan), ..x.clone() }).collect();
@@ -49,7 +63,7 @@ fn plan_report(plan: &Plan, f: &[au::Finding], max: usize) -> Value {
 
 /// The `plan_check` op: everything wrong with a plan, found without KiCad.
 pub fn plan_check(libs: &Libs, v: &Value) -> Result<Value, String> {
-    let data = load_plan(if v["plan"].is_null() { v } else { &v["plan"] })?;
+    let data = plan_of(v, "plan_check", CHECK_ARGS)?;
     let expect = load_expect(&v["expect"])?; let partial = v["partial"].as_bool() == Some(true);
     let mut plan = Plan::new(&data, libs, false);
     let (f, nets) = sp::findings(&mut plan, expect.as_deref(), partial);
@@ -72,7 +86,7 @@ pub fn plan_check(libs: &Libs, v: &Value) -> Result<Value, String> {
 /// anything on it), page and title block set when the file is not being created (`create` then carries them). Refused, with the
 /// findings, while the plan has any (`force: true` draws it anyway). Answers the ops and the settings a `create: true` takes.
 pub fn plan_apply(libs: &Libs, v: &Value, existing: Option<&[u8]>) -> Result<(Vec<Value>, Value), Value> {
-    let data = load_plan(if v["plan"].is_null() { v } else { &v["plan"] }).map_err(|e| json!({"error": e}))?;
+    let data = plan_of(v, "plan_apply", APPLY_ARGS).map_err(|e| json!({"error": e}))?;
     let expect = load_expect(&v["expect"]).map_err(|e| json!({"error": e}))?;
     let mut plan = Plan::new(&data, libs, false);
     let (f, _) = sp::findings(&mut plan, expect.as_deref(), false);

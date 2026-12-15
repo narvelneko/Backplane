@@ -213,6 +213,23 @@ fn kinds(l: &Libs, data: &Value, expect: Option<&[(String, Vec<String>)]>) -> (V
     super::kedit::batch::validate_ops(o, false, "/p/sub.kicad_sch").unwrap();
 }
 
+/// Kestrel report 08: a key the plan format does not have is refused by name, in the op, the plan, a block and a part.
+#[test] fn unknown_keys_are_refused() {
+    let d = libdir(); let l = libs(&d);
+    let good = plan(vec![reg_block(true, None), hdr_block()], json!({}));
+    let e = st::plan_apply(&l, &json!({"plan": good, "sheet": "Sub"}), None).unwrap_err();
+    assert!(e["error"].as_str().unwrap().contains("plan_apply has no `sheet`: the sheet drawn on is the one whose file is the call's path"), "{e}");
+    let e = st::plan_check(&l, &json!({"plan": good, "force": true})).unwrap_err(); assert!(e.contains("plan_check has no `force`"), "{e}");
+    // the op itself as the plan: its own keys are not the plan's
+    assert_eq!(st::plan_check(&l, &json!({"blocks": good["blocks"], "paper": "auto", "title": "t", "layout": true})).unwrap()["clean"].clone(), json!(true));
+    let mut bad = good.clone(); bad["papr"] = json!("A4"); bad["blocks"][0]["colour"] = json!("red"); bad["blocks"][1]["parts"][0]["rotate"] = json!(90);
+    bad["blocks"][0]["power"][0]["stubb"] = json!(2); bad["blocks"][1]["labels"] = json!({"J1.1": {"net": "MODE_SEL", "glob": true}}); bad["netclasses"] = json!([{"name": "P", "nets": [], "colour": "red"}]);
+    let c = st::plan_check(&l, &json!({"plan": bad})).unwrap(); let text: String = c["findings"].as_array().unwrap().iter().flat_map(|g| g["items"].as_array().unwrap().iter().map(|i| format!("{}\n", i["message"].as_str().unwrap_or("")))).collect();
+    assert_eq!(c["clean"], json!(false));
+    for want in ["plan: no key `papr`", "block \"Regulator\": no key `colour`", "block \"Header\" parts[0] (J1): no key `rotate`", "block \"Regulator\" power +5V: no key `stubb`", "block \"Header\" labels MODE_SEL: no key `glob`", "netclasses[0]: no key `colour`"] { assert!(text.contains(want), "{want} in {text}") }
+    let e = st::plan_apply(&l, &json!({"plan": bad}), None).unwrap_err(); assert!(e["error"].as_str().unwrap().contains("NOT APPLIED"), "{e}");
+}
+
 #[test] fn the_target_sheet_is_found_from_the_file() {
     let d = crate::plat::tmp::dir("sch-target"); let w = |n: &str, t: &str| { let f = d.join(n); std::fs::create_dir_all(f.parent().unwrap()).unwrap(); std::fs::write(&f, t).unwrap(); f.to_string_lossy().into_owned() };
     let sheet = |name: &str, file: &str| format!("(sheet (at 0 0) (size 10 10) (uuid \"u-{name}\") (property \"Sheetname\" \"{name}\" (at 0 0 0)) (property \"Sheetfile\" \"{file}\" (at 0 0 0)))");

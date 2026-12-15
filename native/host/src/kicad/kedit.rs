@@ -631,11 +631,17 @@ pub fn sym_field(raw: &mut Value, name: &str, t: &str) {
     let fs = raw["user_fields"].as_array_mut().unwrap();
     match fs.iter_mut().find(|f| f["name"] == json!(name)) { Some(f) => f["text"]["text"] = json!(t), None => fs.push(new) }
 }
+/// A symbol's `mirror` ("x": top and bottom swapped, "y": left and right) as KiCad's transform's (mirror_x, mirror_y).
+pub fn sym_mirror(v: &Value) -> Result<(bool, bool), String> {
+    match v["mirror"].as_str() { _ if v["mirror"].is_null() => Ok((false, false)), Some("") => Ok((false, false)), Some("x") => Ok((true, false)), Some("y") => Ok((false, true)), _ => Err(format!("symbol.mirror is \"x\" or \"y\", not {}", v["mirror"])) }
+}
 /// A placed symbol's pins: (number, name, where a wire joins it, the direction away from the body), in the sheet's millimetres.
 pub fn sym_pins(raw: &Value) -> Vec<(String, String, (f64, f64), (f64, f64))> {
     let (px, py) = (mm(&raw["position"]["x_nm"]), mm(&raw["position"]["y_nm"])); let (sn, cs) = (sso(&raw["transform"]["orientation"]) as f64).to_radians().sin_cos();
     let unit = raw["unit"]["unit"].as_u64().unwrap_or(1); let r3 = |v: f64| (v * 1e4).round() / 1e4;
-    let turn = |x: f64, y: f64| (x * cs + y * sn, -x * sn + y * cs);
+    // KiCad mirrors the library drawing first, then turns it (SCH_SYMBOL::SetOrientation: the mirror is the incremental transform)
+    let (mx, my) = (raw["transform"]["mirror_x"].as_bool() == Some(true), raw["transform"]["mirror_y"].as_bool() == Some(true));
+    let turn = |x: f64, y: f64| { let (x, y) = (if my { -x } else { x }, if mx { -y } else { y }); (x * cs + y * sn, -x * sn + y * cs) };
     raw["definition"]["items"].as_array().into_iter().flatten().filter(|i| i["item"]["@type"].as_str().is_some_and(|t| t.ends_with(".SchematicPin")) && matches!(i["unit"]["unit"].as_u64(), None | Some(0)) | (i["unit"]["unit"].as_u64() == Some(unit))).map(|i| { let p = &i["item"];
         let (x, y) = turn(mm(&p["position"]["x_nm"]), mm(&p["position"]["y_nm"]));
         let o = match p["orientation"].as_str().unwrap_or("") { "SPO_UP" => (0.0, 1.0), "SPO_DOWN" => (0.0, -1.0), "SPO_LEFT" => (1.0, 0.0), _ => (-1.0, 0.0) }; let (ox, oy) = turn(o.0, o.1);
@@ -764,6 +770,7 @@ pub fn build(item: &Value) -> Result<Vec<Value>, String> {
         "symbol" => { let lib = text("lib"); let (nick, entry) = lib.split_once(':').ok_or("symbol.lib is Library:Symbol")?; let id = json!({"library_nickname": nick, "entry_name": entry});
             let mut s = json!({"@type": format!("{ST}SchematicSymbolInstance"), "position": point(&v["at"], "at")?, "definition": {"id": id}, "lib_id": id, "unit": {"unit": v["unit"].as_u64().unwrap_or(1)},
                 "transform": {"orientation": format!("SSO_{}", v["rot"].as_i64().unwrap_or(0))}, "reference_field": {"name": "Reference", "text": {"text": text("ref")}}});
+            let (mx, my) = sym_mirror(v)?; if mx { s["transform"]["mirror_x"] = json!(true) } if my { s["transform"]["mirror_y"] = json!(true) }
             if v["value"].is_string() { s["value_field"] = json!({"name": "Value", "text": {"text": text("value")}}) }
             let mut fs: Vec<Value> = v["fields"].as_object().into_iter().flatten().map(|(n, t)| sch_field(n, t.as_str().unwrap_or(""), &s)).collect();
             if let Some(f) = v["footprint"].as_str() { fs.retain(|x| x["name"] != "Footprint"); fs.push(sch_field("Footprint", f, &s)) }
@@ -1714,10 +1721,12 @@ impl Run<'_> {
         }
     }
     async fn symbol_template(&mut self, it: &Value, sheet: &Value) -> Result<Value, String> {
-        let v = &it["symbol"]; let lib = v["lib"].as_str().unwrap_or(""); let (nick, entry) = lib.split_once(':').ok_or("symbol.lib is Library:Symbol")?;
+        let v = &it["symbol"]; let lib = v["lib"].as_str().unwrap_or(""); let (nick, entry) = lib.split_once(':').ok_or("symbol.lib is Library:Symbol")?; let (mx, my) = sym_mirror(v)?;
         let mut msg = json!({"header": self.header(sheet), "lib_id": {"library_nickname": nick, "entry_name": entry}, "position": point(&v["at"], "at")?, "orientation": format!("SSO_{}", v["rot"].as_i64().unwrap_or(0)), "unit": {"unit": v["unit"].as_u64().unwrap_or(1)}});
         if let Some(r) = v["ref"].as_str() { msg["reference"] = json!(r) }
-        let t = self.from_library(&format!("{S}PlaceSymbolFromLibrary"), msg).await.map_err(|e| format!("symbol {lib}: {e}"))?;
+        let mut t = self.from_library(&format!("{S}PlaceSymbolFromLibrary"), msg).await.map_err(|e| format!("symbol {lib}: {e}"))?;
+        // PlaceSymbolFromLibrary takes no mirror: the placement is given it, so its pins (what wires join) and the item sent are mirrored
+        if mx { t["transform"]["mirror_x"] = json!(true) } if my { t["transform"]["mirror_y"] = json!(true) }
         if hollow(&t) && v["allow_empty"].as_bool() != Some(true) { return Err(format!("symbol {lib}: the template KiCad placed is empty: its definition has no pins and nothing drawn, only fields ({}). {HOLLOW}", fields_named(&t))) }
         Ok(t)
     }
@@ -1752,6 +1761,7 @@ impl Run<'_> {
                     "rot": sso(&it["transform"]["orientation"]), "unit": it["unit"]["unit"].as_u64().unwrap_or(1), "allow_empty": it["allow_empty"].as_bool().unwrap_or(false)}});
                 let rf = it["reference_field"]["text"]["text"].as_str().filter(|r| !r.is_empty()).map(str::to_string);
                 if let Some(r) = &rf { entry["symbol"]["ref"] = json!(r) }
+                match (it["transform"]["mirror_x"].as_bool() == Some(true), it["transform"]["mirror_y"].as_bool() == Some(true)) { (true, false) => entry["symbol"]["mirror"] = json!("x"), (false, true) => entry["symbol"]["mirror"] = json!("y"), _ => {} }
                 let t = self.symbol_template(&entry, &sheet).await?;
                 if let Some(r) = rf { self.planned.insert(r, t.clone()); }
                 // KiCad's definition stays whole (its body, pins, the part's fields, what it extends): the raw item's {id} is what it was
@@ -3555,6 +3565,13 @@ mod tests {
             {"item": {"@type": "x.SchematicPin", "number": "1", "name": "A", "position": {"y_nm": "-4000000"}, "orientation": "SPO_DOWN"}, "unit": {"unit": 1}}, {"item": {"@type": "x.SchematicPin", "number": "9", "position": {}, "orientation": "SPO_UP"}, "unit": {"unit": 2}}]}});
         assert_eq!(sym_pins(&sym("SSO_0")), vec![("1".to_string(), "A".to_string(), (10.0, 16.0), (0.0, -1.0))], "the other unit's pin is not this symbol's");
         assert_eq!(sym_pins(&sym("SSO_90"))[0].2, (6.0, 20.0)); assert_eq!(sym_pins(&sym("SSO_90"))[0].3, (-1.0, 0.0));
+        // a mirror flips the library drawing before it is turned (Kestrel report 08)
+        let mirrored = |rot: &str, k: &str| { let mut s = sym(rot); s["transform"][k] = json!(true); s };
+        assert_eq!((sym_pins(&mirrored("SSO_0", "mirror_x"))[0].2, sym_pins(&mirrored("SSO_0", "mirror_x"))[0].3), ((10.0, 24.0), (0.0, 1.0)));
+        assert_eq!(sym_pins(&mirrored("SSO_90", "mirror_x"))[0].2, (14.0, 20.0)); assert_eq!(sym_pins(&mirrored("SSO_0", "mirror_y"))[0].2, (10.0, 16.0));
+        let b = build(&json!({"symbol": {"lib": "Device:Q", "ref": "Q1", "at": [1, 2], "rot": 90, "mirror": "y"}})).unwrap();
+        assert_eq!(b[0]["transform"], json!({"orientation": "SSO_90", "mirror_y": true}));
+        assert!(build(&json!({"symbol": {"lib": "Device:Q", "ref": "Q1", "at": [1, 2], "mirror": "z"}})).unwrap_err().contains("mirror"));
         // pins: {pin: net}: a short wire off each pin and the net's power symbol at its end; a net the power library lacks gets a label
         let f = fake(None); let out = go_on(&f, "/p/b.kicad_sch", json!({"ops": [{"add": [{"symbol": {"lib": "Device:D", "ref": "D7", "at": [10, 20], "footprint": "L:F", "pins": {"A": "+3V3", "2": "GND"}}}, {"wire": ["D7.1", [14, 10]]}, {"label": {"text": "X", "at": "D7.K"}}]}]})).unwrap();
         let made = sent(&f, "CreateItems"); let items = made["items"].as_array().unwrap();

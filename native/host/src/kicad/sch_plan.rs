@@ -16,7 +16,7 @@ const BLOCK_KEYS: [&str; 6] = ["parts", "wires", "power", "labels", "nc", "flags
 /// older form's.
 const PLAN_KEYS: &[&str] = &["paper", "title", "rev", "company", "date", "comments", "blocks", "rows", "netclasses", "notes", "legend", "path", "parts", "wires", "power", "labels", "nc", "flags"];
 const BLOCK_ALL: &[&str] = &["title", "color", "parts", "wires", "power", "labels", "nc", "flags", "box"];
-const PART_KEYS: &[&str] = &["ref", "lib", "value", "at", "rot", "unit", "fp", "footprint", "mpn", "fields", "text"];
+const PART_KEYS: &[&str] = &["ref", "lib", "value", "at", "rot", "mirror", "unit", "fp", "footprint", "mpn", "fields", "text"];
 const POWER_KEYS: &[&str] = &["pin", "at", "net", "stub", "dir", "drop", "symbol"];
 const LABEL_KEYS: &[&str] = &["pin", "at", "net", "stub", "dir", "global"];
 const NETCLASS_KEYS: &[&str] = &["name", "color", "nets"];
@@ -421,8 +421,10 @@ impl<'l> Plan<'l> {
             let Some(ls) = self.libs.load(lib, name) else { self.err(format!("{refd}: symbol {lib_id} not found (check the name with {{pins: \"{lib_id}\"}})")); continue };
             let mut rot = int(&pd["rot"]).unwrap_or(0);
             if ![0, 90, 180, 270].contains(&rot) { self.err(format!("{refd}: rot {rot} must be 0, 90, 180 or 270")); rot = 0 }
+            // a mirror flips the library drawing first, then it is turned (KiCad's own order): the pins are placed through both
+            let mirror = match &pd["mirror"] { Value::Null => "", Value::String(m) if ["", "x", "y"].contains(&m.as_str()) => m.as_str(), m => { self.err(format!("{refd}: mirror {m} must be \"x\" (top and bottom swapped) or \"y\" (left and right swapped)")); "" } }.to_string();
             let unit = int(&pd["unit"]).unwrap_or(1).max(1) as u32; let at = self.upt(&pd["at"], &format!("{refd} at"));
-            let (mut body, _, pins) = au::place(Some(&ls), at, rot, "", unit, 1, &refd);
+            let (mut body, _, pins) = au::place(Some(&ls), at, rot, &mirror, unit, 1, &refd);
             if body.x1 - body.x0 < 1.6 && (body.centre().0 - at.0).abs() < 1.0 { body = B::new(at.0 - 0.9, body.y0, at.0 + 0.9, body.y1) }
             if body.y1 - body.y0 < 1.6 && (body.centre().1 - at.1).abs() < 1.0 { body = B::new(body.x0, at.1 - 0.9, body.x1, at.1 + 0.9) }
             let mut full = body; for p in pins.iter().filter(|p| !p.hidden) { full = B::new(full.x0.min(p.at.0), full.y0.min(p.at.1), full.x1.max(p.at.0), full.y1.max(p.at.1)) }
@@ -432,7 +434,7 @@ impl<'l> Plan<'l> {
             if let Some(m) = pd["mpn"].as_str() { fields.insert("MPN".into(), m.into()); }
             if self.parts.get(&refd).is_some_and(|ix| ix.iter().any(|j| self.m.symbols[*j].unit == unit)) { self.err(format!("{refd}: placed twice (unit {unit})")) }
             let mut props: BTreeMap<String, String> = [("Reference".to_string(), refd.clone()), ("Value".into(), value.clone()), ("Footprint".into(), fp.clone())].into_iter().collect(); props.extend(fields.clone());
-            let sym = Sym { refd: refd.clone(), value, lib: lib_id.clone(), at, rot, mirror: String::new(), unit, body, full, pins, power: false, props, on_board: true, fields, fp, two_pin: ls.two_pin(), ..Default::default() };
+            let sym = Sym { refd: refd.clone(), value, lib: lib_id.clone(), at, rot, mirror, unit, body, full, pins, power: false, props, on_board: true, fields, fp, two_pin: ls.two_pin(), ..Default::default() };
             let ix = self.m.symbols.len(); self.m.symbols.push(sym); self.parts.entry(refd.clone()).or_default().push(ix);
             let multi = self.parts[&refd].len() > 1; for j in self.parts[&refd].clone() { self.m.symbols[j].multi = multi }
             self.fields(ix, pd["text"].as_str(), &ls);
@@ -443,11 +445,12 @@ impl<'l> Plan<'l> {
         let s = &self.m.symbols[ix]; let (x, y) = s.at; let b = s.body; let (cx, cy) = b.centre(); let (refd, val) = (s.refd.clone(), s.value.clone());
         let sides: HashSet<&str> = s.pins.iter().filter(|p| !p.hidden).map(|p| p.side).collect();
         let horizontal = s.two_pin && sides.iter().all(|x| *x == "left" || *x == "right");
-        let (two, rot) = (s.two_pin, s.rot);
+        let (two, rot, mirrored) = (s.two_pin, s.rot, !s.mirror.is_empty());
         let mode = match mode {
             Some(m) => m.to_string(),
             None => {
-                if rot == 0 && !two {
+                // the library's places hold for the part as drawn in the library: a mirrored IC gets its texts placed like a rotated one
+                if rot == 0 && !two && !mirrored {
                     for (n, txt) in [("Reference", &refd), ("Value", &val)] {
                         let Some(p) = ls.prop(n) else { continue }; if p.eff.hidden { continue }
                         let (ax, ay) = (x + p.at.0, y - p.at.1);
@@ -790,13 +793,14 @@ pub fn to_units(msg: &str, plan: &Plan) -> String {
 /// A `set` that puts a placed part's reference and value where the plan says, drawn horizontally.
 fn field_set_op(s: &Sym, lay: &Lay) -> Value {
     let ang = if s.rot.rem_euclid(180) == 90 { 90 } else { 0 };
-    // KiCad draws a field through its symbol's transform: at 90 (text angle 90) and at 180 the left/right justification comes out mirrored
-    let flipped = s.rot == 90 || s.rot == 180;
+    // KiCad draws a field through its symbol's transform: at 90 (text angle 90) and at 180 the left/right justification comes out mirrored,
+    // and once more by a mirror "y" (the texts are drawn horizontally; a mirror "x" leaves a horizontal text's justification)
+    let flipped = (s.rot == 90 || s.rot == 180) != (s.mirror == "y");
     let mut raw = Map::new();
     for (n, ax, ay, hj) in lay {
         let hj = if flipped { match *hj { "left" => "right", "right" => "left", o => o } } else { hj };
         let mut t = json!({"position": xy_nm((*ax, *ay))});
-        if !(s.rot == 0 && s.lib_hj.get(n) == Some(&(hj, 0))) { t["attributes"] = json!({"angle": {"value_degrees": ang}, "horizontal_alignment": format!("HA_{}", hj.to_uppercase()), "vertical_alignment": "VA_CENTER"}) }
+        if !(s.rot == 0 && s.mirror.is_empty() && s.lib_hj.get(n) == Some(&(hj, 0))) { t["attributes"] = json!({"angle": {"value_degrees": ang}, "horizontal_alignment": format!("HA_{}", hj.to_uppercase()), "vertical_alignment": "VA_CENTER"}) }
         raw.insert(if n == "Reference" { "reference_field".into() } else { "value_field".into() }, json!({"text": t}));
     }
     // one unit of a multi-unit part is named by its unit: the reference alone would move the texts of every unit to one place
@@ -810,7 +814,7 @@ pub fn ops(plan: &Plan) -> Vec<Value> {
     let mut syms = vec![];
     for s in m.symbols.iter().filter(|s| !s.power) {
         let mut it = json!({"lib": s.lib, "ref": s.refd, "value": s.value, "at": [s.at.0, s.at.1]});
-        if s.rot != 0 { it["rot"] = json!(s.rot) } if s.unit != 1 { it["unit"] = json!(s.unit) }
+        if s.rot != 0 { it["rot"] = json!(s.rot) } if !s.mirror.is_empty() { it["mirror"] = json!(s.mirror) } if s.unit != 1 { it["unit"] = json!(s.unit) }
         if !s.fp.is_empty() { it["footprint"] = json!(s.fp) } if !s.fields.is_empty() { it["fields"] = json!(s.fields) }
         syms.push(json!({"symbol": it}));
     }

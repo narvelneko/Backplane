@@ -230,6 +230,26 @@ fn kinds(l: &Libs, data: &Value, expect: Option<&[(String, Vec<String>)]>) -> (V
     let e = st::plan_apply(&l, &json!({"plan": bad}), None).unwrap_err(); assert!(e["error"].as_str().unwrap().contains("NOT APPLIED"), "{e}");
 }
 
+/// Kestrel report 08: `mirror` on a part is read, its pins placed through it, and sent.
+#[test] fn a_mirrored_part_has_its_pins_mirrored_and_is_drawn_so() {
+    let d = libdir(); let l = libs(&d);
+    let part = |m: Value| json!({"parts": [{"ref": "U1", "lib": "T:REG", "value": "REG", "at": [100, 100], "fp": "F:REG", "mpn": "REG-1", "mirror": m}]});
+    let p = Plan::new(&part(json!("y")), &l, false); assert!(p.errors.is_empty(), "{:?}", p.errors);
+    let s = &p.m.symbols[0]; let pin = |n: &str| s.pins.iter().find(|x| x.number == n).unwrap().clone();
+    // VIN (library x -7.62, leaving left) is on the right once mirrored left to right; GND stays at the bottom
+    let near = |a: f64, b: f64| (a - b).abs() < 1e-6;
+    assert!(near(pin("1").at.0, 134.62) && near(pin("1").at.1, 124.46) && pin("1").side == "right", "{:?}", pin("1"));
+    assert!(near(pin("3").at.0, 119.38) && pin("3").side == "left" && pin("2").side == "bottom");
+    let px = Plan::new(&part(json!("x")), &l, false); let s = &px.m.symbols[0];
+    assert!(s.pins.iter().find(|x| x.number == "2").unwrap().side == "top" && near(s.pins.iter().find(|x| x.number == "1").unwrap().at.1, 129.54));
+    // sent with the symbol; its texts are placed (and set) rather than left at the library's unmirrored places
+    let ops = sp::ops(&p);
+    assert!(ops.iter().any(|o| o["add"].as_array().is_some_and(|a| a.iter().any(|i| i["symbol"]["ref"] == "U1" && i["symbol"]["mirror"] == "y"))), "{ops:?}");
+    assert!(ops.iter().any(|o| o["set"] == json!(["U1"])), "{ops:?}");
+    super::kedit::batch::validate_ops(&ops, false, "/p/x.kicad_sch").unwrap();
+    assert!(Plan::new(&part(json!("z")), &l, false).errors.iter().any(|e| e.contains("U1: mirror \"z\" must be")));
+}
+
 #[test] fn the_target_sheet_is_found_from_the_file() {
     let d = crate::plat::tmp::dir("sch-target"); let w = |n: &str, t: &str| { let f = d.join(n); std::fs::create_dir_all(f.parent().unwrap()).unwrap(); std::fs::write(&f, t).unwrap(); f.to_string_lossy().into_owned() };
     let sheet = |name: &str, file: &str| format!("(sheet (at 0 0) (size 10 10) (uuid \"u-{name}\") (property \"Sheetname\" \"{name}\" (at 0 0 0)) (property \"Sheetfile\" \"{file}\" (at 0 0 0)))");

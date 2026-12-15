@@ -2228,7 +2228,7 @@ impl Run<'_> {
                         for n in &order {
                             if out_of(Some(deadline)) { cut = true; break }
                             attempted.insert(n.clone());
-                            let snap = b.clone(); let o = kr::Opts { width: wof[n], layers: layers.clone(), vias, via, planes: false, deadline: Some(deadline) };
+                            let snap = b.clone(); let o = kr::Opts { width: wof[n], layers: layers.clone(), vias, via, planes: false, deadline: Some(deadline), steps: None };
                             let r = match kr::route_net(&mut b, n, &o) { Err(_) if layers.is_empty() && b.planes != 0 => { b = snap; kr::route_net(&mut b, n, &kr::Opts { planes: true, ..o }) } r => r };
                             res.push((n.clone(), r));
                             if out_of(Some(deadline)) { cut = true; break }

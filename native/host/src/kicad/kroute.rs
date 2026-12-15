@@ -327,13 +327,20 @@ pub fn check_item(b: &Board, shape: &Shape, layers: u64, net: &str, kind: Kind, 
 pub struct Opts { pub width: f64, /** copper layers to route on (indices); empty: the layers the net's pads are on, then every signal layer */ pub layers: Vec<usize>, /** false: no vias */ pub vias: bool, /** a via size to use instead of the board's */ pub via: Option<(f64, f64)>, /** plane layers too (a track there costs three times its length where it cuts another net's pour) */ pub planes: bool,
     /// when the routing stops: what it routed by then is kept (kicad_edit's route `budget`, so a long job answers with its finished
     /// copper inside the caller's tool limit instead of being killed whole). None: no budget.
-    pub deadline: Option<std::time::Instant> }
+    pub deadline: Option<std::time::Instant>,
+    /// the search's step budget in each window (None: by the window's size, [`step_budget`])
+    pub steps: Option<usize> }
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Routed { pub tracks: Vec<(P, P, usize)>, pub vias: Vec<(P, Span)>, pub length: f64 }
 
 const TRACK: u8 = 1; const VIA: u8 = 2; const POUR: u8 = 4; const OWNPAD: u8 = 8; const UVIA: u8 = 16; const NEAR: u8 = 32; const COURT: u8 = 64;
 /// How much room a track is given over its clearance where there is room (a cell nearer than this to other copper costs more).
 const ROOM: f64 = 0.1;
+/// The search's step budget in one window of `cells` grid cells over all its layers: four steps a cell (half its states), at least 8 and at
+/// most 20 million, so a long net's wide window is searched far enough and memory and time stay bounded (the states are capped at 40 million).
+pub fn step_budget(cells: usize) -> usize { cells.saturating_mul(4).clamp(8_000_000, 20_000_000) }
+/// Queued states beyond which the search gives up as out of budget (8 bytes each).
+const HEAP_MAX: usize = 64_000_000;
 const DIRS: [(i32, i32); 8] = [(1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1), (0, -1), (1, -1)];
 struct Grid { x0: f64, y0: f64, g: f64, nx: usize, ny: usize, nl: usize, block: Vec<u8>, own: Vec<u32> }
 impl Grid {
@@ -456,12 +463,13 @@ fn step(b: &Board, net: &str, o: &Opts) -> Result<Option<Routed>, String> {
         // start: every free cell of the source group, as a move in no direction yet (kept as all eight directions at once)
         for l in 0..nl { if route & 1 << l == 0 { continue } for c in 0..n { let id = gr.own[l * n + c]; if id != 0 && roots[id as usize - 1] == src && gr.block[l * n + c] & TRACK == 0 {
             for d in 0..8 { let s = (l * n + c) * 8 + d; cost[s] = 0.0; heap.push(Node(est(gr.at(c)), s as u32)) } } } }
-        if heap.is_empty() { last = format!("{what}: the net's copper there has no room for a {} mm track at {clr} mm clearance", o.width); continue }        let (mut goal, mut pops) = (None, 0usize);
+        if heap.is_empty() { last = format!("{what}: the net's copper there has no room for a {} mm track at {clr} mm clearance", o.width); continue }
+        let (mut goal, mut pops, mut gave_up) = (None, 0usize, false); let steps = o.steps.unwrap_or_else(|| step_budget(n * route.count_ones() as usize));
         while let Some(Node(f, s)) = heap.pop() {
             let s = s as usize; let (lc, d) = (s / 8, s % 8); let (l, c) = (lc / n, lc % n); let gc = cost[s];
             if f > gc + est(gr.at(c)) + 1e-3 { continue }
             let id = gr.own[lc]; if id != 0 && roots[id as usize - 1] != src { goal = Some(s); break }
-            pops += 1; if pops > 8_000_000 { break }
+            pops += 1; if pops > steps || (pops & 4095 == 0 && heap.len() > HEAP_MAX) { gave_up = true; break }
             if pops & 4095 == 0 && out_of(o.deadline) { timed_out = true; break }
             let (cx, cy) = ((c % gr.nx) as i32, (c / gr.nx) as i32);
             if track_blocked & (1u64 << l) == 0 {
@@ -485,6 +493,8 @@ fn step(b: &Board, net: &str, o: &Opts) -> Result<Option<Routed>, String> {
                     let nc = gc + 1.0 + 0.4 * (sp.to - sp.from) as f32 + rare[si] + if sp.ty != "VT_MICRO" && gr.block[c] & COURT != 0 { 3.0 } else { 0.0 }; for nd in 0..8 { let s2 = (l2 * n + c) * 8 + nd; if nc < cost[s2] { cost[s2] = nc; from[s2] = s as u32; how[s2] = si as u8 + 1; heap.push(Node(nc + est(gr.at(c)), s2 as u32)) } } } }
         }
         let Some(goal) = goal else { last = if timed_out { format!("{what}: the time budget ran out before a way was found") }
+            // out of steps is not a dead end: the search stopped before it had tried every way in its window
+            else if gave_up { format!("{what}: the search gave up after {pops} steps over a {w:.1} x {h:.1} mm window ({g:.3} mm grid): not proven unroutable (a way may need a wider detour, more layers or vias)") }
             else { format!("{what}: no way for a {} mm track at {clr} mm clearance{}", o.width, if spans.is_empty() { " without vias" } else { "" }) }; continue };
         // the way back, as (point, layer)
         let mut path: Vec<(P, usize)> = vec![]; let mut via_at: HashMap<usize, usize> = HashMap::new(); let mut s = goal;
@@ -600,7 +610,7 @@ mod tests {
     use super::*;
     fn pad(r: &str, n: &str, net: &str, c: P, hx: f64, hy: f64, deg: f64) -> Item { Item { shape: Shape::Rect(c, hx, hy, deg, 0.0), layers: 1, net: net.into(), kind: Kind::Pad, of: (r.into(), n.into()), smd: true } }
     fn board(items: Vec<Item>) -> Board { Board { layers: vec!["F.Cu".into(), "B.Cu".into()], items, min_clearance: 0.15, spans: vec![Span { from: 0, to: 1, ty: "VT_THROUGH".into(), size: 0.5, drill: 0.3, n: 1, like: Value::Null }], ..Default::default() } }
-    fn opts() -> Opts { Opts { width: 0.2, layers: vec![], vias: true, via: None, planes: false, deadline: None } }
+    fn opts() -> Opts { Opts { width: 0.2, layers: vec![], vias: true, via: None, planes: false, deadline: None, steps: None } }
     /// every routed track keeps its clearance to every other net's copper (the model's own check, exact)
     fn clean(b: &Board, net: &str, r: &Routed, w: f64) -> bool {
         r.tracks.iter().all(|(a, z, l)| Shape::Capsule(*a, *z, 0.0).samples(0.01).iter().all(|p| b.items.iter().all(|it| it.net == net || it.layers & 1 << l == 0 || it.shape.dist(*p) >= w / 2.0 + 0.15 - 1e-6)))
@@ -679,6 +689,16 @@ mod tests {
         assert_eq!(r.vias.len(), 2, "{r:?}"); assert!(r.tracks.iter().any(|t| t.2 == 1)); assert!(clean(&b, "A", &r, 0.2));
         let e = route_net(&mut board(items), "A", &Opts { vias: false, ..opts() }).unwrap_err().1;
         assert!(e.contains("R1.1 and R2.1") && e.contains("without vias"), "{e}");
+    }
+    /// A search that runs out of steps says so, and is not reported as a dead end; the budget grows with the window (bounded).
+    #[test] fn an_exhausted_search_is_not_a_dead_end() {
+        let wall = Item { shape: Shape::Capsule(P(2.0, -30.0), P(2.0, 30.0), 0.1), layers: 1, net: "B".into(), kind: Kind::Track, of: Default::default(), smd: false };
+        let items = vec![pad("R1", "1", "A", P(0.0, 0.0), 0.2, 0.2, 0.0), pad("R2", "1", "A", P(4.0, 0.0), 0.2, 0.2, 0.0), wall];
+        let e = route_net(&mut board(items.clone()), "A", &Opts { vias: false, steps: Some(500), ..opts() }).unwrap_err().1;
+        assert!(e.contains("R1.1 and R2.1") && e.contains("gave up after 501 steps") && e.contains("mm window") && e.contains("not proven unroutable") && !e.contains("no way"), "{e}");
+        // the whole window searched: a real dead end
+        assert!(route_net(&mut board(items), "A", &Opts { vias: false, ..opts() }).unwrap_err().1.contains("no way"));
+        assert_eq!(step_budget(1000), 8_000_000); assert_eq!(step_budget(3_000_000), 12_000_000); assert_eq!(step_budget(usize::MAX), 20_000_000);
     }
     /// Route.budget: a deadline in the past stops the router at once with its word, one far off changes nothing, and a budget cut
     /// mid-net keeps the copper the earlier connections routed (Err's first field, which kicad_edit commits).

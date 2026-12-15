@@ -858,7 +858,8 @@ pub fn ops(plan: &Plan) -> Vec<Value> {
     out
 }
 
-/// Ops that empty a saved sheet so a plan is drawn on a clean page: selectors for what `kicad_edit` matches, ids for drawings.
+/// Ops that empty a saved sheet so a plan is drawn on a clean page: selectors for what `kicad_edit` matches, ids for drawings. Each one
+/// is `optional`: what an earlier one took with it (KiCad drops a wire's junctions with the wire) is not an error.
 pub fn clear_ops(text: &[u8]) -> Vec<Value> {
     let Some(forms) = sexpr::forms(text) else { return vec![] };
     let forms: Vec<Sx> = forms.iter().map(|f| sexpr::parse(f)).collect();
@@ -871,6 +872,7 @@ pub fn clear_ops(text: &[u8]) -> Vec<Value> {
     if has(&["no_connect"]) { ops.push(json!({"delete": {"kind": "no_connect", "near": [0, 0, 5000]}})) }
     let ids: Vec<String> = forms.iter().filter(|f| ["rectangle", "polyline", "text", "text_box", "circle", "arc"].contains(&f.name())).map(|f| f.attr("uuid").to_string()).filter(|u| !u.is_empty()).collect();
     if !ids.is_empty() { ops.push(json!({"delete": ids})) }
+    for o in &mut ops { o["optional"] = json!(true) }
     ops
 }
 

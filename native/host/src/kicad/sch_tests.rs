@@ -187,8 +187,8 @@ fn kinds(l: &Libs, data: &Value, expect: Option<&[(String, Vec<String>)]>) -> (V
     let old = br#"(kicad_sch (version 20250114) (paper "A4") (symbol (lib_id "Device:R") (at 10 10 0) (property "Reference" "R1" (at 0 0 0))) (wire (pts (xy 0 0) (xy 1 0))) (label "X" (at 0 0 0)) (text "Hi" (at 1 1 0) (uuid "abc-1")) (rectangle (start 0 0) (end 5 5) (uuid "abc-2")))"#;
     let a = st::expand(&json!({"path": "/x.kicad_sch", "ops": [{"plan_apply": {"plan": good}}]}), &l, Some(old), "/").unwrap();
     let o = a["ops"].as_array().unwrap();
-    assert_eq!(o[0], json!({"delete": {"kind": "symbol", "ref": "*", "sheet": "/"}}));
-    assert!(o.contains(&json!({"delete": ["abc-1", "abc-2"], "sheet": "/"})) && o.iter().any(|x| x.get("page_settings").is_some()) && o.iter().any(|x| x["title_block"]["title"] == "t"));
+    assert_eq!(o[0], json!({"delete": {"kind": "symbol", "ref": "*", "sheet": "/"}, "optional": true}));
+    assert!(o.contains(&json!({"delete": ["abc-1", "abc-2"], "sheet": "/", "optional": true})) && o.iter().filter(|x| x.get("delete").is_some()).all(|x| x["optional"] == json!(true)) && o.iter().any(|x| x.get("page_settings").is_some()) && o.iter().any(|x| x["title_block"]["title"] == "t"));
     let keep = st::expand(&json!({"path": "/x.kicad_sch", "ops": [{"plan_apply": {"plan": good, "clear": false}}]}), &l, Some(old), "/").unwrap();
     assert!(keep["ops"].as_array().unwrap().iter().all(|x| x.get("delete").is_none()));
 }

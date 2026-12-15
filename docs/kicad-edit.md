@@ -28,8 +28,11 @@ partial commits or stray files behind. `delete` accepts `optional: true` (on the
 `{deleted: 0}` on zero matches and skip `IDS_NONEXISTENT` by UUID without aborting the batch, while still enforcing the
 filter guard (`delete needs more than a kind`, ignoring non-filter keys such as `limit`, `fields`, `raw`, and `optional`).
 
-An op that fails drops the commit: none of the call's item changes stay and nothing is saved. Net classes, rules and
-raw `ipc` commands that ran before it are not undone; the error names them. KiCad shows a commit's changes only once it
+An op that fails drops the commit: none of the call's item changes stay and the document is not saved. Ops that act at
+once and ran before it (net classes, rules, which are written to the `.kicad_dru` then, refills, netlist imports, page
+settings, title blocks, library reloads and raw `ipc` commands) are not undone; the error names them and where each is
+kept (`already applied, not undone: rule (written to board.kicad_dru)`), leading with them when no commit was
+kept. KiCad shows a commit's changes only once it
 ends, so a `find` after a change ends the commit so far (its rows are the document as changed); a later failure then
 keeps and saves what came before that split, and attaches structured resumable fields on the error JSON
 (`committed_through`, `failed_op`, `committed_saved`, `dropped_ops` excluding already-applied non-transactional ops and

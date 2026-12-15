@@ -986,6 +986,18 @@ pub fn lib_scope_enum(s: &str) -> Result<&'static str, String> {
         _ => Err(format!("unknown library scope `{s}` (use project, global, or both)")),
     }
 }
+/// The ops of a failing call that act outside its commit (`batch::is_nontransactional_verb`), which dropping the commit does not undo
+/// (report 10), each with where it is kept: a rule is written to the board's .kicad_dru at once, the others are in KiCad's open
+/// document or project.
+pub fn kept_outside(ops: &[Value], path: &str) -> Vec<String> {
+    let dru = format!("{}.kicad_dru", std::path::Path::new(path).file_stem().and_then(|s| s.to_str()).unwrap_or("the board's"));
+    ops.iter().map(verb).filter(|v| batch::is_nontransactional_verb(v)).map(|v| match v {
+        "rule" => format!("rule (written to {dru})"),
+        "netclass" => "netclass (in the project's net classes)".to_string(),
+        "refill" | "import_netlist" | "page_settings" | "title_block" => format!("{v} (in the open document)"),
+        _ => v.to_string(),
+    }).collect()
+}
 /// Build `ReloadLibrary` or `LoadAllLibraries` for one `reload_library` op: the command, then the messages in groups, and whether every
 /// message of a group is sent (`true`, scope both) or only until one answers LCS_OK. KiCad's ReloadLibrary takes one table (it refuses
 /// LTS_BOTH), so a nickname without a scope is one group per nickname, project table then global (the project's shadows the global's
@@ -2807,7 +2819,9 @@ pub async fn run_with_timeouts_err(
                     .filter(|v| batch::is_nontransactional_verb(v))
                     .map(str::to_string)
                     .collect();
-                let ran = if ran_vec.is_empty() { String::new() } else { format!(" (already applied, not undone: {})", ran_vec.join(", ")) };
+                // the message says where each is kept, so an agent does not send it again (report 10); `ran_vec` stays the bare verbs
+                let kept = kept_outside(&ops[..i], path);
+                let ran = if kept.is_empty() { String::new() } else { format!(" (already applied, not undone: {})", kept.join(", ")) };
                 let retained_ids = std::mem::take(&mut r.ambiguous_retained);
                 let replay_unsafe = !retained_ids.is_empty();
                 // an op that needed the changes so far in the document (a find, a delete or set of what this call added, a symbol's placement)
@@ -2891,7 +2905,11 @@ pub async fn run_with_timeouts_err(
                         retained_ids,
                     ));
                 }
-                return Err(batch::RunError::plain(format!("op {} ({}): {e}. Nothing was saved; this call's item changes were dropped{ran}.", i + 1, verb(op))));
+                // what is kept comes first: an agent told "nothing was saved" sends those again (report 10)
+                if !kept.is_empty() {
+                    return Err(batch::RunError::plain(format!("op {} ({}): {e}. Already applied, not undone: {}. This call's item changes were dropped and the document was not saved.", i + 1, verb(op), kept.join(", "))));
+                }
+                return Err(batch::RunError::plain(format!("op {} ({}): {e}. Nothing was saved; this call's item changes were dropped.", i + 1, verb(op))));
             }
         }
     }
@@ -3494,7 +3512,12 @@ mod tests {
         assert!(e.starts_with("op 2 (set): no footprint `R9`. Nothing was saved"), "{e}");
         assert_eq!(sent(&f, "EndCommit")["action"], "CMA_DROP"); assert!(!names(&f).contains(&"SaveDocument".to_string()));
         let f = fake(Some("CreateItems")); let e = go(&f, json!({"ops": [{"netclass": {"name": "USB", "clearance": 0.2}}, {"add": {"via": {"at": [1, 1], "size": 0.6, "drill": 0.3, "net": "GND"}}}]})).unwrap_err();
-        assert!(e.contains("op 2 (add): KiCad answered AS_BAD_REQUEST: no") && e.contains("already applied, not undone: netclass"), "{e}");
+        assert!(e.starts_with("op 2 (add): KiCad answered AS_BAD_REQUEST: no. Already applied, not undone: netclass (in the project's net classes). This call's item changes were dropped") && !e.contains("Nothing was saved"), "{e}");
+        // report 10: a rule is on disk at once; the answer leads with it rather than "Nothing was saved"
+        let e = go(&fake(None), json!({"ops": [{"rule": {"name": "J1 slots", "condition": "A.memberOfFootprint('J1')", "constraints": [{"type": "hole_to_hole", "min": 0}]}}, {"reload_library": "Local"}, {"set": ["R1", "R9"], "value": "1k"}]})).unwrap_err();
+        assert!(e.starts_with("op 3 (set): no footprint `R9`. Already applied, not undone: rule (written to b.kicad_dru), reload_library. This call's item changes were dropped and the document was not saved."), "{e}");
+        assert!(!e.contains("Nothing was saved"), "{e}");
+        assert_eq!(kept_outside(&[json!({"move": "R1"}), json!({"title_block": {}}), json!({"find": {}})], "/p/main.kicad_pcb"), ["title_block (in the open document)"]);
         assert!(go(&fake(None), json!({"ops": [{"paint": 1}]})).unwrap_err().starts_with("op 1: an op is one of") && go(&fake(None), json!({})).is_err());
         assert!(go(&fake(None), json!({"ops": [{"delete": {"kind": "track"}}]})).unwrap_err().contains("delete needs more than a kind"));
     }
@@ -3552,6 +3575,9 @@ mod tests {
         let out = go(&f, json!({"ops": [{"move": "R1", "by": [1, 0]}, {"find": {"kind": "footprint", "ref": "R1"}}, {"set": "R9", "value": "x"}]})).unwrap_err();
         assert_eq!(names(&f), ["GetOpenDocuments", "OpenDocument", "GetItems", "BeginCommit", "UpdateItems", "EndCommit", "GetItems", "SaveDocument"], "the find ended the commit and read the footprints again; the failed op had no commit to drop");
         assert!(out.contains("op 3 (set)") && out.contains("before op 2 (find) were already committed and are saved"), "{out}");
+        // report 10: a split answer names where an op outside the commit is kept, too
+        let out = go(&fake(None), json!({"ops": [{"netclass": {"name": "USB", "clearance": 0.2}}, {"move": "R1", "by": [1, 0]}, {"find": {"kind": "footprint", "ref": "R1"}}, {"set": "R9", "value": "x"}]})).unwrap_err();
+        assert!(out.contains("the later ones were dropped (already applied, not undone: netclass (in the project's net classes))."), "{out}");
         // a symbol: KiCad places it from the library in a dropped commit, and the real one keeps that placement with the asked texts
         let t = json!({"id": {"value": "probe"}, "path": {}, "position": {"x_nm": "1", "y_nm": "2"}, "lib_id": {"library_nickname": "Device", "entry_name": "R"}, "definition": {"items": [1, 2, 3]},
             "reference_field": {"visible": true, "text": {"position": {"x_nm": "5"}, "text": "R"}}, "value_field": {"visible": true, "text": {"position": {"x_nm": "6"}, "text": "R"}}});

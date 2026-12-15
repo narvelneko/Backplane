@@ -1549,6 +1549,30 @@ struct Run<'a> { c: &'a dyn Call, path: String, doc: Value, board: bool, closed:
     timeouts: Timeouts, deadline: std::time::Instant,
     /// This call's place among the hub's calls with a commit on its KiCad editor (`live_commits`), from its first BeginCommit.
     live: Option<Live> }
+/// A footprint's pads, in its file's order.
+fn footprint_pads(fp: &Value) -> Vec<&Value> { fp["definition"]["items"].as_array().into_iter().flatten().filter(|i| i["@type"].as_str().is_some_and(|t| t.ends_with(".Pad"))).collect() }
+/// The pad number a footprint swap lines the new footprint up on (Kestrel report 05): one both footprints have, once each, so the two
+/// anchor pads are the same pad of the part: "1", else the first such number in natural order (A1, A9, A12, B1). None when they share
+/// none: the new footprint keeps the old origin. (Each side's first pad in file order was taken before: a board's NPTH "" against the
+/// library's A1, and the part moved.)
+fn swap_anchor(old: &Value, new: &Value) -> Option<String> {
+    let once = |fp: &Value| { let mut m: std::collections::HashMap<String, usize> = Default::default(); for p in footprint_pads(fp) { *m.entry(p["number"].as_str().unwrap_or("").to_string()).or_default() += 1 } m };
+    let (a, b) = (once(old), once(new));
+    let mut both: Vec<&String> = a.iter().filter(|(n, c)| !n.is_empty() && **c == 1 && b.get(*n) == Some(&1)).map(|(n, _)| n).collect();
+    if both.iter().any(|n| *n == "1") { return Some("1".into()) }
+    both.sort_by(|x, y| natural(x, y)); both.first().map(|n| n.to_string())
+}
+/// Text order with each run of digits compared as a number ("A9" before "A12").
+fn natural(a: &str, b: &str) -> std::cmp::Ordering {
+    fn runs(s: &str) -> Vec<(bool, &str)> { let mut v = vec![]; let mut st = 0; let bs = s.as_bytes();
+        for i in 1..=bs.len() { if i == bs.len() || bs[i].is_ascii_digit() != bs[st].is_ascii_digit() { v.push((bs[st].is_ascii_digit(), &s[st..i])); st = i } } v }
+    let (x, y) = (runs(a), runs(b));
+    for (p, q) in x.iter().zip(&y) {
+        let o = if p.0 && q.0 { let (p, q) = (p.1.trim_start_matches('0'), q.1.trim_start_matches('0')); p.len().cmp(&q.len()).then(p.cmp(q)) } else { p.1.cmp(q.1) };
+        if o != std::cmp::Ordering::Equal { return o }
+    }
+    x.len().cmp(&y.len()).then(a.cmp(b))
+}
 /// Rows a change answers with: what the items are now, so nothing is read again to check it.
 /// What `from_library` does next after KiCad answered "not found": wait for the library, ask once more at once, or give up (its words, or
 /// empty for KiCad's own "not found").
@@ -1878,17 +1902,18 @@ impl Run<'_> {
         } }
         Ok(out)
     }
-    /// A board footprint exchanged for another library footprint: KiCad places the new one where the old stands (pad 1 on the old pad 1,
-    /// the same side and rotation), and the old part keeps its identity (reference, value, fields, its symbol) and each pad its net by number.
+    /// A board footprint exchanged for another library footprint: KiCad places the new one where the old stands (a pad both have on the
+    /// same pad of the old, `swap_anchor`; none: the old origin; the same side and rotation), and the old part keeps its identity
+    /// (reference, value, fields, its symbol) and each pad its net by number.
     async fn swap(&mut self, old: &Value, lib: &str) -> Result<Value, String> {
         let (nick, entry) = lib.split_once(':').ok_or("footprint is Library:Footprint")?;
-        let pad1 = |fp: &Value| { let pads: Vec<&Value> = fp["definition"]["items"].as_array().into_iter().flatten().filter(|i| i["@type"].as_str().is_some_and(|t| t.ends_with(".Pad"))).collect();
-            pads.iter().find(|p| p["number"] == "1").or(pads.first()).map(|p| (mm(&p["position"]["x_nm"]), mm(&p["position"]["y_nm"]))) };
+        let pad_at = |fp: &Value, n: &str| footprint_pads(fp).into_iter().find(|p| p["number"] == n).map(|p| (mm(&p["position"]["x_nm"]), mm(&p["position"]["y_nm"])));
         let (ox, oy) = (mm(&old["position"]["x_nm"]), mm(&old["position"]["y_nm"]));
         let hdr = self.header(&Value::Null); let msg = |x: f64, y: f64| { let mut m = json!({"header": hdr, "lib_id": {"library_nickname": nick, "entry_name": entry}, "position": to_xy(x, y), "layer": old["layer"]}); if old["orientation"]["value_degrees"].is_number() { m["orientation"] = old["orientation"].clone() } m };
         let ty = format!("{B}PlaceFootprintFromLibrary"); let first = msg(ox, oy);
         let mut t = self.from_library(&ty, first).await.map_err(|e| format!("footprint {lib}: {e}"))?;
-        if let (Some(a), Some(b)) = (pad1(old), pad1(&t)) { let (dx, dy) = (a.0 - b.0, a.1 - b.1); if dx.abs() > 1e-6 || dy.abs() > 1e-6 { let again = msg(ox + dx, oy + dy); t = self.from_library(&ty, again).await? } }
+        let anchor = swap_anchor(old, &t).and_then(|n| Some((pad_at(old, &n)?, pad_at(&t, &n)?)));
+        if let Some((a, b)) = anchor { let (dx, dy) = (a.0 - b.0, a.1 - b.1); if dx.abs() > 1e-6 || dy.abs() > 1e-6 { let again = msg(ox + dx, oy + dy); t = self.from_library(&ty, again).await? } }
         let nets: std::collections::HashMap<String, Value> = old["definition"]["items"].as_array().into_iter().flatten().filter(|i| i["@type"].as_str().is_some_and(|t| t.ends_with(".Pad"))).map(|p| (p["number"].as_str().unwrap_or("").to_string(), p["net"].clone())).collect();
         let field = |i: &&Value| i["@type"].as_str().is_some_and(|t| t.ends_with(".Field"));
         let mut items: Vec<Value> = t["definition"]["items"].as_array().into_iter().flatten().filter(|i| !field(i)).cloned().collect();
@@ -3335,6 +3360,17 @@ mod tests {
     fn go(f: &Fake, a: Value) -> Result<Value, String> { go_on(f, "/p/b.kicad_pcb", a) }
     fn go_on(f: &Fake, path: &str, a: Value) -> Result<Value, String> { tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap().block_on(run(f, path, &a)) }
 
+    /// Kestrel report 05: a swap lines up a pad both footprints have once (not each side's first pad: a board's NPTH "" against a
+    /// library's A1), else keeps the old origin.
+    #[test] fn a_swap_anchors_on_a_pad_both_footprints_have() {
+        let fp = |nums: &[&str]| json!({"definition": {"items": nums.iter().map(|n| json!({"@type": format!("{BT}Pad"), "number": n})).collect::<Vec<_>>()}});
+        assert_eq!(swap_anchor(&fp(&["", "", "A1", "B12", "S1", "S1"]), &fp(&["A1", "B12", "S1", "S1", "", ""])).as_deref(), Some("A1"));
+        assert_eq!(swap_anchor(&fp(&["2", "1"]), &fp(&["1", "2"])).as_deref(), Some("1"));
+        assert_eq!(swap_anchor(&fp(&["1", "1", "A12", "A9"]), &fp(&["A9", "A12", "1"])).as_deref(), Some("A9"), "a pad 1 twice is no anchor; A9 before A12");
+        assert_eq!(swap_anchor(&fp(&["", "1"]), &fp(&["", "A1"])), None, "no pad in common: the old origin is kept");
+        assert_eq!(swap_anchor(&fp(&[]), &fp(&["1"])), None);
+        let mut v = vec!["B1", "A12", "A9", "10", "9", "A09x"]; v.sort_by(|a, b| natural(a, b)); assert_eq!(v, ["9", "10", "A9", "A09x", "A12", "B1"]);
+    }
     /// KiCad's BeginCommit answering `errs` in turn, then as `Fake` does; `raw`: an agent's own kicad_ipc commit is open on the project.
     struct Begins { base: Fake, errs: Mutex<Vec<&'static str>>, raw: bool }
     impl Call for Begins {

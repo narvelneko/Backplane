@@ -137,7 +137,8 @@ and tested without a KiCad; the driver in `kedit.rs` feeds it KiCad's own items)
   their clearance. A courtyard that overlaps is pushed out the shortest way and centred in a slot between two parts; a
   pad a few hundredths too near a track moves off it by what is missing.
 - **A footprint exchange** (`set: refs, footprint: "Lib:Name"` on a board). KiCad places the new footprint where the old
-  one stands (in a dropped commit), pad 1 on the old pad 1, and the old part is updated with that definition: its id,
+  one stands (in a dropped commit), a pad both have once on the same pad of the old (pad 1, else the first such number in
+  natural order; none in common: the old origin), and the old part is updated with that definition: its id,
   reference, value, fields, symbol link and each pad's net (by number) stay.
 - **A schematic group.** `pins: {pin: net}` on a new symbol joins each pin to its net with a 2.54 mm wire and the net's
   power symbol (the next free `#PWR` number), or a label where the power library has none. A point may be a pin

@@ -168,13 +168,13 @@ fn kinds(l: &Libs, data: &Value, expect: Option<&[(String, Vec<String>)]>) -> (V
     let bad = plan(vec![reg_block(false, None), hdr_block()], json!({}));
     let e = st::plan_apply(&l, &json!({"plan": bad}), None).unwrap_err();
     assert!(e["error"].as_str().unwrap().contains("NOT APPLIED"), "{e}");
-    assert!(st::expand(&json!({"path": "/x.kicad_sch", "ops": [{"plan_apply": {"plan": bad}}]}), &l, None).is_err());
+    assert!(st::expand(&json!({"path": "/x.kicad_sch", "ops": [{"plan_apply": {"plan": bad}}]}), &l, None, "/").is_err());
     let good = plan(vec![reg_block(true, None), hdr_block()], json!({"netclasses": [{"name": "Power", "color": "red", "nets": ["+3V3"]}], "notes": ["1. A note."]}));
     let c = st::plan_check(&l, &json!({"plan": good, "layout": true})).unwrap();
     assert_eq!(c["clean"], json!(true), "{c}"); assert!(c["summary"].as_str().unwrap().starts_with("PLAN CLEAN"));
     assert_eq!(c["blocks"].as_array().unwrap().len(), 2);
     // a new file: create takes the plan's paper and title block, and the ops draw it
-    let a = st::expand(&json!({"path": "/x.kicad_sch", "create": true, "ops": [{"plan_apply": {"plan": good}}]}), &l, None).unwrap();
+    let a = st::expand(&json!({"path": "/x.kicad_sch", "create": true, "ops": [{"plan_apply": {"plan": good}}]}), &l, None, "/").unwrap();
     let date = a["create"]["date"].as_str().unwrap();
     assert!(date.len() == 10 && date.as_bytes()[4] == b'-' && date.as_bytes()[7] == b'-', "{date}");
     assert_eq!((a["create"]["paper"].clone(), a["create"]["title"].clone()), (json!("A4"), json!("t")));
@@ -185,12 +185,49 @@ fn kinds(l: &Libs, data: &Value, expect: Option<&[(String, Vec<String>)]>) -> (V
     for o in a["ops"].as_array().unwrap() { assert!(["add", "set", "ipc"].iter().any(|k| o.get(*k).is_some()), "{o}") }
     // an existing sheet: cleared first, page and title block set
     let old = br#"(kicad_sch (version 20250114) (paper "A4") (symbol (lib_id "Device:R") (at 10 10 0) (property "Reference" "R1" (at 0 0 0))) (wire (pts (xy 0 0) (xy 1 0))) (label "X" (at 0 0 0)) (text "Hi" (at 1 1 0) (uuid "abc-1")) (rectangle (start 0 0) (end 5 5) (uuid "abc-2")))"#;
-    let a = st::expand(&json!({"path": "/x.kicad_sch", "ops": [{"plan_apply": {"plan": good}}]}), &l, Some(old)).unwrap();
+    let a = st::expand(&json!({"path": "/x.kicad_sch", "ops": [{"plan_apply": {"plan": good}}]}), &l, Some(old), "/").unwrap();
     let o = a["ops"].as_array().unwrap();
-    assert_eq!(o[0], json!({"delete": {"kind": "symbol", "ref": "*"}}));
-    assert!(o.contains(&json!({"delete": ["abc-1", "abc-2"]})) && o.iter().any(|x| x.get("page_settings").is_some()) && o.iter().any(|x| x["title_block"]["title"] == "t"));
-    let keep = st::expand(&json!({"path": "/x.kicad_sch", "ops": [{"plan_apply": {"plan": good, "clear": false}}]}), &l, Some(old)).unwrap();
+    assert_eq!(o[0], json!({"delete": {"kind": "symbol", "ref": "*", "sheet": "/"}}));
+    assert!(o.contains(&json!({"delete": ["abc-1", "abc-2"], "sheet": "/"})) && o.iter().any(|x| x.get("page_settings").is_some()) && o.iter().any(|x| x["title_block"]["title"] == "t"));
+    let keep = st::expand(&json!({"path": "/x.kicad_sch", "ops": [{"plan_apply": {"plan": good, "clear": false}}]}), &l, Some(old), "/").unwrap();
     assert!(keep["ops"].as_array().unwrap().iter().all(|x| x.get("delete").is_none()));
+}
+
+/// Kestrel report 08: a plan aimed at a sub-sheet's file is drawn and cleared on that sheet alone.
+#[test] fn plan_apply_draws_on_the_sheet_of_its_path() {
+    let d = libdir(); let l = libs(&d);
+    let good = plan(vec![reg_block(true, None), hdr_block()], json!({}));
+    let old = br#"(kicad_sch (version 20250114) (paper "A4") (symbol (lib_id "Device:R") (at 10 10 0) (property "Reference" "R9" (at 0 0 0))) (wire (pts (xy 0 0) (xy 1 0))) (junction (at 0 0)) (label "X" (at 0 0 0)) (text "Hi" (at 1 1 0) (uuid "abc-1")))"#;
+    let a = st::expand(&json!({"path": "/p/sub.kicad_sch", "ops": [{"find": {"kind": "symbol"}}, {"plan_apply": {"plan": good}}]}), &l, Some(old), "/Sub/").unwrap();
+    let o = a["ops"].as_array().unwrap();
+    // the call's own ops are left as they are
+    assert_eq!(o[0], json!({"find": {"kind": "symbol"}}));
+    for x in &o[1..] {
+        if let Some(sel) = x["delete"].as_object() { assert_eq!(sel["sheet"], json!("/Sub/"), "{x}"); continue }
+        if x.get("set").is_some() { assert_eq!(x["set"]["sheet"], json!("/Sub/"), "{x}"); assert_eq!(x["set"]["kind"], json!("symbol")); continue }
+        if x.get("ipc").is_some() { continue }
+        assert_eq!(x["sheet"], json!("/Sub/"), "{x}");
+    }
+    assert!(o.iter().filter(|x| x["delete"].is_object()).count() >= 4 && o.iter().any(|x| x.get("set").is_some()) && o.iter().any(|x| x.get("add").is_some()));
+    // the ops on that sheet still pass kicad_edit's check of the whole call, made before anything is sent
+    super::kedit::batch::validate_ops(o, false, "/p/sub.kicad_sch").unwrap();
+}
+
+#[test] fn the_target_sheet_is_found_from_the_file() {
+    let d = crate::plat::tmp::dir("sch-target"); let w = |n: &str, t: &str| { let f = d.join(n); std::fs::create_dir_all(f.parent().unwrap()).unwrap(); std::fs::write(&f, t).unwrap(); f.to_string_lossy().into_owned() };
+    let sheet = |name: &str, file: &str| format!("(sheet (at 0 0) (size 10 10) (uuid \"u-{name}\") (property \"Sheetname\" \"{name}\" (at 0 0 0)) (property \"Sheetfile\" \"{file}\" (at 0 0 0)))");
+    w("r.kicad_pro", "{}");
+    let root = w("r.kicad_sch", &format!("(kicad_sch (uuid \"R0\") {} {} {})", sheet("Sub", "sub.kicad_sch"), sheet("A", "twice.kicad_sch"), sheet("B", "./twice.kicad_sch")));
+    let sub = w("sub.kicad_sch", &format!("(kicad_sch (uuid \"S0\") {})", sheet("Inner", "inner/deep.kicad_sch")));
+    let deep = w("inner/deep.kicad_sch", "(kicad_sch (uuid \"D0\"))"); let twice = w("twice.kicad_sch", "(kicad_sch)"); let orphan = w("orphan.kicad_sch", "(kicad_sch)");
+    assert_eq!(st::target_sheet(&root).unwrap(), "/");
+    assert_eq!(st::target_sheet(&sub).unwrap(), "/Sub/");
+    assert_eq!(st::target_sheet(&deep).unwrap(), "/Sub/Inner/");
+    let e = st::target_sheet(&twice).unwrap_err(); assert!(e.contains("2 sheets") && e.contains("/A/") && e.contains("/B/") && e.contains("Nothing was changed"), "{e}");
+    let e = st::target_sheet(&orphan).unwrap_err(); assert!(e.contains("no sheet of its hierarchy") && e.contains("Nothing was changed"), "{e}");
+    // a file of no project is its own root
+    let lone = crate::plat::tmp::dir("sch-lone"); let f = lone.join("x.kicad_sch"); std::fs::write(&f, "(kicad_sch)").unwrap();
+    assert_eq!(st::target_sheet(&f.to_string_lossy()).unwrap(), "/");
 }
 
 #[test] fn plan_findings_speak_block_units() {
@@ -282,6 +319,6 @@ fn saved(d: &std::path::Path, body: &str) -> String {
     let expect = std::env::var("SCH_EXPECT").ok().map(|e| json!(e)).unwrap_or(Value::Null);
     let c = st::plan_check(&libs, &json!({"plan": plan, "layout": true, "nets": true, "expect": expect})).unwrap();
     std::fs::write(format!("{o}/check.json"), serde_json::to_string_pretty(&c).unwrap()).unwrap();
-    let a = st::expand(&json!({"path": plan["path"], "create": true, "ops": [{"plan_apply": {"plan": plan, "force": true}}]}), &libs, None).unwrap();
+    let a = st::expand(&json!({"path": plan["path"], "create": true, "ops": [{"plan_apply": {"plan": plan, "force": true}}]}), &libs, None, "/").unwrap();
     std::fs::write(format!("{o}/ops.json"), serde_json::to_string_pretty(&a).unwrap()).unwrap();
 }

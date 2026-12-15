@@ -103,14 +103,81 @@ fn today() -> String {
     format!("{:04}-{month:02}-{day:02}", yoe + era * 400 + i64::from(month <= 2))
 }
 
-/// The call's arguments with each `plan_apply` replaced by its ops; a `create: true` takes the plan's paper and title block.
-pub fn expand(a: &Value, libs: &Libs, existing: Option<&[u8]>) -> Result<Value, Value> {
+/// A path with `.` and `..` steps taken out, as text: how two sheet files are compared.
+fn norm(p: &str) -> String {
+    let mut out: Vec<&str> = vec![];
+    for c in p.split(['/', '\\']) { match c { "" | "." => {}, ".." => { out.pop(); } c => out.push(c) } }
+    format!("{}{}", if p.starts_with('/') { "/" } else { "" }, out.join("/"))
+}
+/// Every sheet instance of the hierarchy under `root` whose file is `target`, by its names' path ("/Power/", "/Power/Filter/"). `read`: a
+/// schematic file's text by path.
+pub fn sheet_instances(root: &str, target: &str, read: &dyn Fn(&str) -> Option<String>) -> Vec<String> {
+    fn walk(file: &str, names: &str, target: &str, read: &dyn Fn(&str) -> Option<String>, out: &mut Vec<String>, depth: u32) {
+        if depth > 8 { return }
+        let Some(text) = read(file) else { return };
+        for s in super::sexpr::parse(text.as_bytes()).all("sheet") {
+            let (name, f) = (super::schematic::sheet_prop(s, "Sheetname", "Sheet name"), super::schematic::sheet_prop(s, "Sheetfile", "Sheet file"));
+            if f.is_empty() { continue }
+            let path = norm(&if crate::plat::fs::is_abs(f) { f.to_string() } else { format!("{}{f}", file.rfind(['/', '\\']).map(|i| &file[..=i]).unwrap_or("")) });
+            let n = format!("{names}{name}/");
+            if path == target { out.push(n.clone()) }
+            walk(&path, &n, target, read, out, depth + 1);
+        }
+    }
+    let mut out = vec![]; walk(&norm(root), "/", &norm(target), read, &mut out, 0); out
+}
+/// The sheet a `plan_apply` on `path` draws on and clears: "/" for the root schematic (or a file of no project), else the names' path of
+/// the one sheet that `path` is the file of, in the hierarchy of the project's root schematic. KiCad edits the project's root document
+/// and puts what has no sheet on the root (or the sheet on screen), and a selector with no sheet matches on every sheet: a sub-sheet's
+/// plan must name its sheet. A file that is no sheet of its project, or the file of several sheets (each its own copy of the drawing),
+/// is refused.
+pub fn target_sheet(path: &str) -> Result<String, String> {
+    let p = Path::new(path); let me = norm(path);
+    let read = |f: &str| std::fs::read_to_string(f).ok();
+    // the root schematic of each project file in the folders above, nearest first (the file's own folder: its project)
+    let mut roots: Vec<(String, bool)> = vec![];
+    for (k, d) in p.ancestors().skip(1).take(4).enumerate() {
+        let Ok(rd) = std::fs::read_dir(d) else { continue };
+        let mut pros: Vec<PathBuf> = rd.flatten().map(|e| e.path()).filter(|f| f.extension().is_some_and(|e| e == "kicad_pro")).collect(); pros.sort();
+        roots.extend(pros.into_iter().map(|pro| (pro.with_extension("kicad_sch").to_string_lossy().into_owned(), k == 0)));
+    }
+    if roots.is_empty() { let (r, _) = super::vrender::resolve_root_schematic(p); roots.push((r.to_string_lossy().into_owned(), true)) }
+    let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    for (root, own) in roots {
+        if norm(&root) == me { return Ok("/".into()) }
+        if !Path::new(&root).is_file() { continue }
+        let at = sheet_instances(&root, path, &read); let rn = Path::new(&root).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        match at.len() {
+            0 if own => return Err(format!("NOT APPLIED: {name} is not the root schematic {rn} and no sheet of its hierarchy uses it, so there is no sheet to draw on. Nothing was changed. Draw on the root ({rn}), or add the sheet first ({{add: [{{sheet: {{name, file: \"{name}\", at}}}}]}} on the root) and plan_apply with path = its file")),
+            0 => continue,
+            1 => return Ok(at[0].clone()),
+            n => return Err(format!("NOT APPLIED: {name} is the file of {n} sheets ({}): plan_apply draws one sheet, and these share their drawing. Nothing was changed. Give each sheet its own file, or draw this one by hand with ops that name the sheet", at.join(", "))),
+        }
+    }
+    Ok("/".into())
+}
+/// An op of the plan aimed at one sheet: `sheet` on the op, and in a selector, so that a `delete` or `set` matches on that sheet only.
+fn on_sheet(mut op: Value, sheet: &str) -> Value {
+    for k in ["delete", "set"] {
+        match op.get(k).cloned() {
+            Some(Value::Object(mut sel)) => { sel.insert("sheet".into(), json!(sheet)); op[k] = Value::Object(sel); return op }
+            Some(Value::Array(refs)) if k == "set" => { op[k] = json!({"kind": "symbol", "ref": refs, "sheet": sheet}); return op }
+            _ => {}
+        }
+    }
+    if op.get("ipc").is_none() { op["sheet"] = json!(sheet) }
+    op
+}
+
+/// The call's arguments with each `plan_apply` replaced by its ops, every one of them on `sheet` (`target_sheet` of the call's path:
+/// the sheet `existing`, the text of that path, was read from); a `create: true` takes the plan's paper and title block.
+pub fn expand(a: &Value, libs: &Libs, existing: Option<&[u8]>, sheet: &str) -> Result<Value, Value> {
     let mut out = a.clone(); let mut new_ops = vec![];
     for op in a["ops"].as_array().into_iter().flatten() {
         let Some(v) = op.get("plan_apply") else { new_ops.push(op.clone()); continue };
         let (ops, settings) = plan_apply(libs, v, existing)?;
         if a["create"] == json!(true) { out["create"] = settings }
-        new_ops.extend(ops);
+        new_ops.extend(ops.into_iter().map(|o| on_sheet(o, sheet)));
     }
     out["ops"] = json!(new_ops);
     if out["message"].is_null() { out["message"] = json!("Draw the schematic plan") }

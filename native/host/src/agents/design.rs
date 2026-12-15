@@ -261,7 +261,10 @@ impl Agents {
         let expanded;
         let a = if sch_tool::has_plan_apply(&a["ops"]) {
             let (routed, root, a2) = (kc::route(path), crate::files::kicad::ipc::runtime(&self.hub).await.root, a.clone());
-            match tokio::task::spawn_blocking(move || { let libs = sch_tool::libs_for(&routed, &root); let existing = std::fs::read(&routed).ok(); sch_tool::expand(&a2, &libs, existing.as_deref()) }).await {
+            match tokio::task::spawn_blocking(move || { let libs = sch_tool::libs_for(&routed, &root);
+                // the sheet whose file is read here for what to clear is the sheet the plan is drawn on and cleared on
+                let sheet = sch_tool::target_sheet(&routed).map_err(|e| json!({"error": e}))?;
+                let existing = std::fs::read(&routed).ok(); sch_tool::expand(&a2, &libs, existing.as_deref(), &sheet) }).await {
                 Ok(Ok(v)) => { expanded = v; &expanded }
                 Ok(Err(e)) => return (false, e),
                 Err(e) => return fail(&e.to_string()),

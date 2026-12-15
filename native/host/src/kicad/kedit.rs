@@ -1641,6 +1641,8 @@ impl Run<'_> {
     /// The raw items a selector picks, each with its sheet.
     async fn pick(&mut self, sel: &Value) -> Result<Vec<(Value, Value)>, String> {
         let kind = sel["kind"].as_str().unwrap_or("").to_string();
+        // a sheet that is not there matches nothing, never everything (a row whose sheet is not known passes `sheet`)
+        if !self.board && sel["sheet"].is_string() { self.sheet(&sel["sheet"]).await?; }
         let human: std::collections::HashMap<String, String> = if self.board || sel["sheet"].is_null() { Default::default() } else { self.sheets().await?.into_iter().map(|(h, p)| (p.to_string(), h)).collect() };
         Ok(self.items(&kind).await?.into_iter().filter(|(raw, sheet)| { let mut r = row(&kind, raw, true); if r.get("sheet").is_none() { if let Some(h) = human.get(&sheet.to_string()) { r["sheet"] = json!(h) } } matches(sel, &r) }).collect())
     }
@@ -3286,6 +3288,13 @@ mod tests {
         let f = fake(None); go(&f, json!({"ops": [{"find": "zone"}, {"set": {"kind": "zone", "net": "+1V8"}, "name": "Z"}, {"delete": {"kind": "track", "net": "GND"}}, {"netclass": {"name": "N", "clearance": 0.2}}, {"refill": true}]})).unwrap();
         const SENT: &[&str] = &["GetOpenDocuments", "OpenDocument", "GetItems", "BeginCommit", "UpdateItems", "DeleteItems", "EndCommit", "SetNetClasses", "GetNetClasses", "GetNetClassAssignments", "RefillZones", "SaveDocument"];
         assert!(names(&f).iter().all(|n| SENT.contains(&n.as_str())), "{:?}", names(&f));
+    }
+    #[test] fn a_selectors_sheet_must_be_there_and_matches_that_sheet_only() {
+        // Kestrel report 08: a plan's clear on one sheet ({kind: "symbol", ref: "*", sheet}) never reaches another sheet's items
+        let f = fake(None); let out = go_on(&f, "/p/b.kicad_sch", json!({"ops": [{"find": {"kind": "symbol", "ref": "*", "sheet": "/"}}, {"find": {"kind": "symbol", "ref": "*"}}]})).unwrap();
+        assert_eq!((out["results"][0]["rows"].as_array().unwrap().len(), out["results"][1]["rows"].as_array().unwrap().len()), (0, 1), "{out}");
+        // a sheet that is not there is an error, not a selector that matches every row
+        let e = go_on(&fake(None), "/p/b.kicad_sch", json!({"ops": [{"delete": {"kind": "wire", "near": [0, 0, 5000], "sheet": "/Nope/"}}]})).unwrap_err(); assert!(e.contains("no sheet `/Nope/`"), "{e}");
     }
     #[test] fn what_is_set_on_a_sub_sheets_symbol_is_read_back_from_the_saved_files() {
         let sheet = |v: &str, mpn: &str| format!("(kicad_sch\n\t(lib_symbols\n\t\t(symbol \"R\")\n\t)\n\t(symbol\n\t\t(lib_id \"Device:R\")\n\t\t(property \"Value\" \"{v}\")\n\t\t(property \"MPN\" \"{mpn}\")\n\t\t(instances (path \"/a/b\" (reference \"R1\")))\n\t)\n\t(symbol\n\t\t(lib_id \"Device:R\")\n\t\t(property \"Value\" \"1k\")\n\t\t(instances (path \"/a/b\" (reference \"R2\")))\n\t)\n)");

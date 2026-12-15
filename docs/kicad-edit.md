@@ -30,7 +30,9 @@ filter guard (`delete needs more than a kind`, ignoring non-filter keys such as 
 
 An op that fails drops the commit: none of the call's item changes stay and nothing is saved. Net classes, rules and
 raw `ipc` commands that ran before it are not undone; the error names them. KiCad shows a commit's changes only once it
-ends, so a `find` after a change ends the commit so far (its rows are the document as changed); a later failure then
+ends, so a `find` after a change ends the commit so far (its rows are the document as changed), and so does a `set` or
+`move` after a change KiCad does not show until then (an add, a placement, a raw write, or an update of a footprint it
+picks again: a move after a swap); a later failure then
 keeps and saves what came before that split, and attaches structured resumable fields on the error JSON
 (`committed_through`, `failed_op`, `committed_saved`, `dropped_ops` excluding already-applied non-transactional ops and
 already-committed new sheets, `dropped_op_indices`, `partial_results`). When `place_footprint` carries post-placement

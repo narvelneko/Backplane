@@ -1548,7 +1548,11 @@ struct Run<'a> { c: &'a dyn Call, path: String, doc: Value, board: bool, closed:
     /// Per-step timeouts and overall wall-clock deadline for this `kicad_edit` call.
     timeouts: Timeouts, deadline: std::time::Instant,
     /// This call's place among the hub's calls with a commit on its KiCad editor (`live_commits`), from its first BeginCommit.
-    live: Option<Live> }
+    live: Option<Live>,
+    /// The open commit made items KiCad's reads do not show until it ends (an add, a placement, a raw write), and the footprints it updated:
+    /// KiCad stages a footprint's update as the old one removed and a new one added under its id, so a read shows the old one (an update of
+    /// any other item changes it in place).
+    staged: bool, replaced: std::collections::HashSet<String> }
 /// A footprint's pads, in its file's order.
 fn footprint_pads(fp: &Value) -> Vec<&Value> { fp["definition"]["items"].as_array().into_iter().flatten().filter(|i| i["@type"].as_str().is_some_and(|t| t.ends_with(".Pad"))).collect() }
 /// The pad number a footprint swap lines the new footprint up on (Kestrel report 05): one both footprints have, once each, so the two
@@ -1702,7 +1706,7 @@ impl Run<'_> {
     }
     async fn begin(&mut self) -> Result<(), String> {
         if self.commit.is_none() { self.commit = Some(self.begin_commit().await?) }
-        self.wrote = true; self.cache.clear(); Ok(())
+        self.wrote = true; self.cache.clear(); self.staged = true; Ok(())
     }
     /// BeginCommit, its id; never a commit left open in KiCad under the hub's client (Kestrel report 03). One whose outcome is unknown
     /// (`begin_unknown`) is followed by a CMA_DROP, which KiCad takes after it: what it opens late is dropped. KiCad's "already has a commit in
@@ -1744,6 +1748,7 @@ impl Run<'_> {
     }
     async fn end(&mut self, action: &str, message: &str) -> Result<(), String> {
         let Some(id) = self.commit.take() else { return Ok(()) };
+        self.staged = false; self.replaced.clear();
         self.c.call(&format!("{C}EndCommit"), json!({"header": self.header(&Value::Null), "id": id, "action": action, "message": message})).await.map(|_| ())
     }
     /// One thing placed by KiCad from its library in a commit that is dropped: the item as KiCad makes it (a symbol's reference and value where
@@ -2020,7 +2025,9 @@ impl Run<'_> {
     }
     /// Update raw items, each on its own sheet.
     async fn update(&mut self, kind: &str, items: Vec<(Value, Value, bool)>) -> Result<Value, String> {
-        self.begin().await?; let n = items.len(); let mut by: Vec<(Value, Vec<Value>)> = vec![];
+        let staged = self.staged; self.begin().await?; self.staged = staged;
+        if kind == "footprint" { self.replaced.extend(items.iter().filter_map(|(raw, _, _)| raw["id"]["value"].as_str().map(str::to_string))) }
+        let n = items.len(); let mut by: Vec<(Value, Vec<Value>)> = vec![];
         let fields = items.iter().any(|(_, _, body)| *body) || kind == "symbol";
         let rows: Vec<Value> = items.iter().take(SHOWN).map(|(raw, _, _)| { let mut r = row(kind, raw, fields); if let Some(o) = r.as_object_mut() { o.remove("id"); } r }).collect();
         let only = std::mem::take(&mut self.only);
@@ -2050,7 +2057,10 @@ impl Run<'_> {
         }
         let mut rows = vec![];
         if !ids.is_empty() {
-            self.begin().await?;
+            // KiCad flips each footprint in place (commit->Modify), so a read in the open commit shows it flipped: not `staged`. A later set
+            // or move of one of them still ends the commit first (`replaced`), as after any update of that footprint
+            let staged = self.staged; self.begin().await?; self.staged = staged;
+            self.replaced.extend(ids.iter().filter_map(|id| id["value"].as_str().map(str::to_string)));
             let r = self.c.call(&format!("{B}FlipItems"), json!({"header": self.header(&Value::Null), "items": ids, "direction": "BFD_LEFT_RIGHT"})).await?;
             if let Some(bad) = status_bad(&r, "flipped_items") { return Err(bad) }
             let results = r["flipped_items"].as_array().ok_or("FlipItems returned no results")?;
@@ -2125,14 +2135,19 @@ impl Run<'_> {
                     self.settle(i).await?;
                     target
                 } else { None };
-                let mut picked = self.pick(&sel).await?;
-                // a symbol this call added a moment ago is in the document only once its commit has ended
+                // a symbol this call added a moment ago is in the document only once its commit has ended; so is all the open commit made
+                // (`staged`) and every footprint it updated (`replaced`, below): read before, a move after a swap wrote the old footprint back
+                // and a set found no zone added earlier in the call (Kestrel reports 06, 12.4)
                 let mine = match &sel["ref"] { Value::String(r) => self.planned.contains_key(r), Value::Array(a) => a.iter().filter_map(Value::as_str).any(|r| self.planned.contains_key(r)), _ => false };
-                if mine && self.commit.is_some() { self.settle(i).await?; picked = self.pick(&sel).await? }
+                if self.commit.is_some() && (mine || self.staged) { self.settle(i).await? }
+                let mut picked = self.pick(&sel).await?;
                 if picked.is_empty() { return Err(format!("nothing matches {sel}")) }
                 // every reference asked for by name must be there: a typo is an error, not a smaller edit
                 if let Some(want) = sel["ref"].as_array() { for w in want.iter().filter_map(Value::as_str).filter(|w| !w.contains(['*', '?'])) { if !picked.iter().any(|(r, _)| row(&kind, r, false)["ref"] == json!(w)) { return Err(format!("no {kind} `{w}`")) } } }
                 if v == "flip" || side { return self.flip(picked, target).await }
+                // a footprint the open commit updated (moved, set, swapped) reads as it was: the commit ends first, else this update would
+                // write the old one back over it
+                if self.commit.is_some() && picked.iter().any(|(r, _)| r["id"]["value"].as_str().is_some_and(|id| self.replaced.contains(id))) { self.settle(i).await?; picked = self.pick(&sel).await? }
                 let mut with = op.as_object().map(|o| o.iter().filter(|(k, _)| if v == "move" { !matches!(k.as_str(), "move" | "by" | "to") } else { k.as_str() != "set" }).map(|(k, v)| (k.clone(), v.clone())).collect::<Map<_, _>>()).unwrap_or_default();
                 if v == "move" { if let Some(to) = op.get("to") { with.insert("at".into(), to.clone()); } if op.get("by").is_none() && with.is_empty() { return Err("move takes by: [dx, dy], to: [x, y] and/or rot".into()) } }
                 else if with.is_empty() { return Err("set takes the row keys to change (value, fields, at, rot, name, clearance, ...)".into()) }
@@ -2261,7 +2276,8 @@ impl Run<'_> {
                     if spec.optional { return Ok(json!({"deleted": 0})) }
                     return Err(format!("nothing matches {}", &op["delete"]))
                 }
-                self.begin().await?; let mut by: Vec<(Value, Vec<Value>)> = vec![];
+                // (what a delete removes still reads as there until the commit ends, as before: it is not `staged`)
+                let staged = self.staged; self.begin().await?; self.staged = staged; let mut by: Vec<(Value, Vec<Value>)> = vec![];
                 for (id, sheet) in ids { match by.iter_mut().find(|(s, _)| *s == sheet) { Some((_, v)) => v.push(id), None => by.push((sheet, vec![id])) } }
                 let mut n = 0usize;
                 for (sheet, ids) in by {
@@ -2797,7 +2813,7 @@ pub async fn run_with_timeouts_err(
             .map_err(|e| batch::RunError::plain(if ipc_timed_out(&e) { format!("document open: {e}") } else { e }))?
     };
     let mut r = Run { c, path: path.to_string(), expect: vec![], deferred: 0, refill_all: false, sch_added: false, symbols_added: 0, pin_stubs_added: 0, explicit_wires_added: 0, planned: Default::default(), added: vec![], lib_kicked: false, pwr: None, touched: vec![], touch_all: false, vacated: vec![], field_fixes: c.caps().iter().any(|x| x == FIELD_FIXES), only: vec![], lib_step: std::time::Duration::from_millis(if cfg!(test) { 1 } else { 500 }), board, closed: false, doc, commit: None, sheets: None, refill: vec![], wrote: false, cache: Default::default(),
-        message: a["message"].as_str().unwrap_or("kicad_edit").to_string(), split_state: batch::SplitState::None, ambiguous_retained: vec![], templates: Default::default(), timeouts: timeouts.clone(), deadline, live: None,
+        message: a["message"].as_str().unwrap_or("kicad_edit").to_string(), split_state: batch::SplitState::None, ambiguous_retained: vec![], templates: Default::default(), timeouts: timeouts.clone(), deadline, live: None, staged: false, replaced: Default::default(),
         dir: std::path::Path::new(path).parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default(), new_sheets: vec![] };
     // KiCad's own check before the edit, so the answer can say what the edit added to it (check: false leaves it out)
     let will_save = writes(&a["ops"]) && ops.iter().any(|o| !matches!(verb(o), "find" | "reload_library" | "revert" | "close" | ""));
@@ -3360,6 +3376,33 @@ mod tests {
     fn go(f: &Fake, a: Value) -> Result<Value, String> { go_on(f, "/p/b.kicad_pcb", a) }
     fn go_on(f: &Fake, path: &str, a: Value) -> Result<Value, String> { tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap().block_on(run(f, path, &a)) }
 
+    /// Kestrel reports 06 and 12.4: a set or move after a change KiCad shows only once the commit ends (a swap, an add) ends the commit
+    /// first, so it reads the board as changed (an add: a zone, or here a track); after updates made in place (a zone's) it reads within the one commit.
+    #[test] fn a_move_after_a_swap_reads_the_swapped_footprint() {
+        let commits = |f: &Fake| names(f).iter().zip(f.log.lock().unwrap().iter()).filter(|(n, (_, m))| *n == "EndCommit" && m["action"] == "CMA_COMMIT").count();
+        let f = fake(None);
+        go(&f, json!({"ops": [{"set": "R1", "footprint": "A:X"}, {"move": "R1", "by": [1, 0]}]})).unwrap();
+        let n = names(&f); let swapped = n.iter().position(|x| x == "UpdateItems").unwrap();
+        assert_eq!(n[swapped + 1..swapped + 4], ["GetItems", "EndCommit", "GetItems"], "the swap is committed before the move reads R1 again: {n:?}");
+        assert_eq!(commits(&f), 2);
+        // footprints updated in one call that are not read again stay in one commit; one moved, then set, is read again
+        let f = fake(None); go(&f, json!({"ops": [{"move": "R1", "by": [1, 0]}, {"set": "C1", "value": "2u2"}]})).unwrap(); assert_eq!(commits(&f), 1);
+        let f = fake(None); go(&f, json!({"ops": [{"move": "R1", "by": [1, 0]}, {"set": "R1", "value": "1k"}]})).unwrap(); assert_eq!(commits(&f), 2);
+        let f = fake(None);
+        go(&f, json!({"ops": [{"add": {"track": {"from": [0, 0], "to": [10, 0], "width": 0.2, "layer": "F.Cu", "net": "GND"}}}, {"set": {"kind": "zone", "net": "+1V8"}, "name": "Z"}]})).unwrap();
+        assert_eq!(commits(&f), 2, "{:?}", names(&f));
+        let f = fake(None);
+        go(&f, json!({"ops": [{"set": {"kind": "zone", "net": "+1V8"}, "name": "Z"}, {"set": {"kind": "zone", "net": "+1V8"}, "priority": 2}]})).unwrap();
+        assert_eq!(commits(&f), 1, "{:?}", names(&f));
+        // a zone added in the call (12.4) is read by a later set only after its commit ended
+        let f = fake(None);
+        go(&f, json!({"ops": [{"add": {"zone": {"net": "GND", "layer": "B.Cu", "outline": [[0, 0], [20, 0], [20, 20]]}}}, {"set": {"kind": "zone", "net": "+1V8"}, "name": "Z"}]})).unwrap();
+        let n = names(&f); let made = n.iter().position(|x| x == "CreateItems").unwrap();
+        assert_eq!(n[made + 1..made + 3], ["EndCommit", "GetItems"], "the added zone is committed before the set reads zones: {n:?}");
+        // a flip changes the footprint in place: another footprint is read in the same commit, the flipped one after it ended
+        let f = fake(None); go(&f, json!({"ops": [{"flip": "R1"}, {"move": "R2", "by": [1, 0]}]})).unwrap(); assert_eq!(commits(&f), 1, "{:?}", names(&f));
+        let f = fake(None); go(&f, json!({"ops": [{"flip": "R1"}, {"move": "R1", "by": [1, 0]}]})).unwrap(); assert_eq!(commits(&f), 2, "{:?}", names(&f));
+    }
     /// Kestrel report 05: a swap lines up a pad both footprints have once (not each side's first pad: a board's NPTH "" against a
     /// library's A1), else keeps the old origin.
     #[test] fn a_swap_anchors_on_a_pad_both_footprints_have() {

@@ -54,6 +54,9 @@ pub fn claude_disallowed(servers: &[&Server]) -> Vec<String> { servers.iter().fi
 fn toml_str(s: &str) -> String { Value::String(s.to_string()).to_string() }
 fn toml_arr(xs: &[String]) -> String { format!("[{}]", xs.iter().map(|x| toml_str(x)).collect::<Vec<_>>().join(",")) }
 fn toml_tbl(kv: &[(String, String)]) -> String { format!("{{{}}}", kv.iter().map(|(k, v)| format!("{}={}", toml_str(k), toml_str(v))).collect::<Vec<_>>().join(",")) }
+/// Codex's limit on one MCP tool call (`tool_timeout_sec`; its default is 60 s, which cut long `kicad_edit` calls while the hub went on and
+/// saved): a day, as Claude's `MCP_TOOL_TIMEOUT` (settings/accounts_io.rs). The hub's own tools bound themselves.
+pub const CODEX_TOOL_TIMEOUT_SEC: u64 = 86_400;
 /// The env variable a Codex process carries a server's secret header in. "TOKEN" in it keeps it out of the commands Codex runs (its shell
 /// environment policy's default excludes).
 /// The name Codex's process carries the thread's url in ("TOKEN": kept out of the commands Codex runs); the wrapper reads it (mcpx/run.rs).
@@ -82,7 +85,7 @@ pub fn codex(servers: &[&Server], c: &Ctx, vault: Vault) -> (Vec<String>, Vec<(S
             if !own.is_empty() { set(format!("{p}.env"), toml_tbl(&own)) }
             if let Some((_, u)) = secret.into_iter().next() { set(format!("{p}.env_vars"), toml_arr(&[CODEX_URL_VAR.to_string()])); if !env.iter().any(|(k, _)| k == CODEX_URL_VAR) { env.push((CODEX_URL_VAR.to_string(), u)) } }
         }
-        set(format!("{p}.startup_timeout_sec"), "60".into());
+        set(format!("{p}.startup_timeout_sec"), "60".into()); set(format!("{p}.tool_timeout_sec"), CODEX_TOOL_TIMEOUT_SEC.to_string());
     }
     (a, env)
 }
@@ -145,8 +148,8 @@ mod tests {
         let kv: Vec<&String> = args.iter().skip(1).step_by(2).collect();
         assert!(args.iter().step_by(2).all(|x| x == "-c"));
         assert_eq!(kv, [
-            "mcp_servers.fetch.command=\"/opt/bp/backplane-hub\"", "mcp_servers.fetch.args=[\"--mcp-run\",\"fetch\"]", "mcp_servers.fetch.env_vars=[\"BACKPLANE_MCP_URL_TOKEN\"]", "mcp_servers.fetch.startup_timeout_sec=60",
-            "mcp_servers.gh.url=\"https://api.githubcopilot.com/mcp/\"", "mcp_servers.gh.http_headers={\"X-Mode\"=\"ro\"}", "mcp_servers.gh.env_http_headers={\"Authorization\"=\"BACKPLANE_MCP_GH_0_TOKEN\"}", "mcp_servers.gh.disabled_tools=[\"delete_repo\"]", "mcp_servers.gh.startup_timeout_sec=60"]);
+            "mcp_servers.fetch.command=\"/opt/bp/backplane-hub\"", "mcp_servers.fetch.args=[\"--mcp-run\",\"fetch\"]", "mcp_servers.fetch.env_vars=[\"BACKPLANE_MCP_URL_TOKEN\"]", "mcp_servers.fetch.startup_timeout_sec=60", "mcp_servers.fetch.tool_timeout_sec=86400",
+            "mcp_servers.gh.url=\"https://api.githubcopilot.com/mcp/\"", "mcp_servers.gh.http_headers={\"X-Mode\"=\"ro\"}", "mcp_servers.gh.env_http_headers={\"Authorization\"=\"BACKPLANE_MCP_GH_0_TOKEN\"}", "mcp_servers.gh.disabled_tools=[\"delete_repo\"]", "mcp_servers.gh.startup_timeout_sec=60", "mcp_servers.gh.tool_timeout_sec=86400"]);
         assert_eq!(env, vec![("BACKPLANE_MCP_URL_TOKEN".to_string(), "http://127.0.0.1:9/mcp/t.1?k=K".to_string()), ("BACKPLANE_MCP_GH_0_TOKEN".to_string(), "Bearer ghp_SECRET".to_string())]);
         assert!(!args.iter().any(|x| x.contains("k=K")), "the thread's key is in no argument (F-009): {args:?}");
         assert!(!args.join(" ").contains("ghp_SECRET"));

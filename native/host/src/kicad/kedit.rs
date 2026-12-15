@@ -665,10 +665,30 @@ pub const HOLLOW: &str = "Nothing was placed from it. KiCad gives a symbol of fi
 fn raw_by_lib(it: &Value) -> bool {
     it["@type"].as_str().is_some_and(|t| t.ends_with(".SchematicSymbolInstance")) && it["definition"]["id"]["entry_name"].is_string() && it["definition"]["items"].as_array().map_or(true, |a| a.is_empty())
 }
+/// A footprint's fields go with it when it moves or turns: KiCad takes each field's place as the update sends it, an absolute board
+/// place, so a field sent where it was stays behind (report 09). Each turns about the old anchor and goes with it, p' = to + R(dθ)(p - from),
+/// R turning as KiCad does on its y-down board (as pads turn, `kroute::Shape::moved`). Its text angle is left as KiCad gives it.
+pub fn carry_fields(raw: &mut Value, to: (f64, f64), rot: f64) {
+    let (fx, fy) = (nm_of(&raw["position"]["x_nm"]), nm_of(&raw["position"]["y_nm"]));
+    let (s, c) = (rot - raw["orientation"]["value_degrees"].as_f64().unwrap_or(0.0)).to_radians().sin_cos();
+    let (s, c) = (if s.abs() < 1e-12 { 0.0 } else { s }, if c.abs() < 1e-12 { 0.0 } else { c });
+    let m = |f: &mut Value| { let p = &f["text"]["text"]["position"]; if !p.is_object() { return }
+        let (x, y) = (nm_of(&p["x_nm"]) - fx, nm_of(&p["y_nm"]) - fy);
+        f["text"]["text"]["position"] = json!({"x_nm": ((to.0 * 1e6 + x * c + y * s).round() as i64).to_string(), "y_nm": ((to.1 * 1e6 - x * s + y * c).round() as i64).to_string()}) };
+    let own: Vec<String> = raw.as_object().into_iter().flat_map(|o| o.keys()).filter(|k| k.ends_with("_field")).cloned().collect();
+    for k in own { m(&mut raw[k.as_str()]) }
+    for f in raw["definition"]["items"].as_array_mut().into_iter().flatten().filter(|i| i["@type"].as_str().is_some_and(|t| t.ends_with(".Field"))) { m(f) }
+}
 /// Apply a row's keys to the raw item (`set`). Says whether a footprint's body (its `definition`) changed, so the update may leave it out.
 pub fn apply(kind: &str, raw: &mut Value, with: &Value) -> Result<bool, String> {
     let Some(o) = with.as_object() else { return Err("with is an object of row keys".into()) };
     let mut body = false;
+    // a footprint moved or turned: its fields first, about the old place, then the place itself (so a field added below is at the new one)
+    if kind == "footprint" && (o.contains_key("at") || o.contains_key("rot")) {
+        let to = match o.get("at") { Some(v) => pair(v).ok_or("at is [x, y] in mm")?, None => (mm(&raw["position"]["x_nm"]), mm(&raw["position"]["y_nm"])) };
+        let rot = match o.get("rot") { Some(v) => v.as_f64().ok_or("rot is a number (mm or degrees)")?, None => raw["orientation"]["value_degrees"].as_f64().unwrap_or(0.0) };
+        carry_fields(raw, to, rot); raw["position"] = to_xy(to.0, to.1); raw["orientation"] = json!({"value_degrees": rot});
+    }
     for (k, v) in o {
         let s = || v.as_str().map(str::to_string).ok_or(format!("{k} is text"));
         let n = || v.as_f64().ok_or(format!("{k} is a number (mm or degrees)"));
@@ -3058,6 +3078,36 @@ mod tests {
         let z = json!({"id": {"value": "z"}, "layers": ["BL_B_Cu"], "copper_settings": {"net": {"name": "+1V8"}, "clearance": {"value_nm": "150000"}, "min_thickness": {"value_nm": "150000"}}, "outline": {"polygons": [{"outline": {"nodes": [1, 2, 3]}}]}, "filled_polygons": [1]});
         assert_eq!(row("zone", &z, false), json!({"id": "z", "name": "", "net": "+1V8", "layers": ["B.Cu"], "priority": 0, "clearance": 0.15, "min_width": 0.15, "corners": 3, "type": ""}));
         assert!(matches(&json!({"layers": ["B.Cu"]}), &row("zone", &z, false)) && matches(&json!({"layers": "B.Cu"}), &json!({"layers": ["B.Cu", "F.Cu"]})) && !matches(&json!({"layers": ["B.Cu"]}), &json!({"layers": ["B.Cu", "F.Cu"]})));
+    }
+    #[test] fn a_moved_footprint_takes_its_fields_along() {
+        // report 09: C226 at (42.255, 66.485) rot 0, its Reference 2.3 mm above it, moved to (241, 131) rot 90
+        let at = |x: f64, y: f64| json!({"x_nm": nm(x), "y_nm": nm(y)});
+        let field = |name: &str, x: f64, y: f64| json!({"@type": format!("{BT}Field"), "name": name, "text": {"text": {"text": name, "position": at(x, y)}}});
+        let c226 = || json!({"position": at(42.255, 66.485), "orientation": {"value_degrees": 0.0}, "reference_field": {"text": {"text": {"text": "C226", "position": at(42.255, 64.185)}}},
+            "value_field": {"text": {"text": {"text": "22uF", "position": at(42.255, 68.785)}}}, "datasheet_field": {"text": {"text": {"text": "~", "position": at(42.255, 66.485)}}},
+            "definition": {"items": [field("MPN", 43.255, 66.485), {"@type": format!("{BT}Pad"), "number": "1", "position": at(40.78, 66.485)}]}});
+        let place = |f: &Value, k: &str| (mm(&f[k]["text"]["text"]["position"]["x_nm"]), mm(&f[k]["text"]["text"]["position"]["y_nm"]));
+        let mut f = c226();
+        assert_eq!(apply("footprint", &mut f, &json!({"at": [241, 131], "rot": 90})), Ok(false));
+        assert_eq!((f["position"].clone(), f["orientation"]["value_degrees"].clone()), (at(241.0, 131.0), json!(90.0)));
+        // 2.3 mm from the new origin, turned with it (KiCad's +90 takes the part's up, -y, to -x), not left at (42.255, 64.185)
+        assert_eq!(place(&f, "reference_field"), (238.7, 131.0));
+        assert_eq!(place(&f, "value_field"), (243.3, 131.0));
+        assert_eq!(place(&f, "datasheet_field"), (241.0, 131.0));
+        // a field of the body too, for an update that sends the body
+        assert_eq!((mm(&f["definition"]["items"][0]["text"]["text"]["position"]["x_nm"]), mm(&f["definition"]["items"][0]["text"]["text"]["position"]["y_nm"])), (241.0, 130.0));
+        // pads are KiCad's to move (the update goes without the body)
+        assert_eq!(f["definition"]["items"][1]["position"], at(40.78, 66.485));
+        // a move alone: every field by the same step (C101 by [20, 0])
+        let mut f = json!({"position": at(18.175, 52.125), "orientation": {"value_degrees": 0.0}, "reference_field": {"text": {"text": {"text": "C101", "position": at(18.18, 50.27)}}}});
+        apply("footprint", &mut f, &json!({"at": [38.175, 52.125]})).unwrap();
+        assert_eq!(place(&f, "reference_field"), (38.18, 50.27));
+        // a turn alone, about where it is: back from 90 to 0 puts the Reference above the part again
+        let mut f = c226(); apply("footprint", &mut f, &json!({"at": [241, 131], "rot": 90})).unwrap(); apply("footprint", &mut f, &json!({"rot": 0})).unwrap();
+        assert_eq!((f["position"].clone(), place(&f, "reference_field"), place(&f, "value_field")), (at(241.0, 131.0), (241.0, 128.7), (241.0, 133.3)));
+        // a field without a place is left as it is, and a bad `at` is still an error
+        let mut f = fp("R1", "10k", 1000000, 2000000); apply("footprint", &mut f, &json!({"at": [3, 4], "rot": 0})).unwrap(); assert!(f["reference_field"]["text"]["text"].get("position").is_none());
+        assert!(apply("footprint", &mut fp("R1", "10k", 0, 0), &json!({"at": "here"})).is_err());
     }
     #[test] fn set_changes_only_what_it_names() {
         let mut f = fp("R1", "10k", 1000000, 2000000);

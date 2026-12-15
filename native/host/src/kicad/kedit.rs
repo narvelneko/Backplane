@@ -54,7 +54,8 @@ pub struct Timeouts {
     pub busy_step: std::time::Duration,
     /// Max wall-clock wait for a single library to load in `from_library`.
     pub lib_wait: std::time::Duration,
-    /// Max wall-clock time for the `route` blocking router.
+    /// The `route` blocking router's limit when the op gives no `budget`. An explicit budget may run to max(300 s, this), whatever
+    /// this is set to (a lowered value does not cap it); `total` is the hard cap for both (`route_budget`).
     pub route: std::time::Duration,
     /// Max wait for pre-edit `check_before` (DRC/ERC).
     pub check_before: std::time::Duration,
@@ -113,6 +114,14 @@ fn timing_log_enabled(a: &Value) -> bool {
 
 fn ipc_timed_out(e: &str) -> bool {
     e.contains("timed out") || e.contains("KiCad did not answer")
+}
+
+/// Route.budget: the router's time limit. An explicit `budget` (seconds, 0 to 300, or to `default` when that is configured longer) wins
+/// over `default` (`Timeouts::route`, 60 s unless BACKPLANE_KEDIT_ROUTE_TIMEOUT_SECS sets it, the limit without one); either is bounded by
+/// `left`, what the call's own overall limit (`Timeouts::total`) leaves.
+pub fn route_budget(asked: Option<f64>, default: std::time::Duration, left: std::time::Duration) -> std::time::Duration {
+    let most = default.as_secs_f64().max(300.0);
+    asked.map_or(default, |b| std::time::Duration::from_secs_f64(if b.is_finite() { b.clamp(0.0, most) } else { 0.0 })).min(left)
 }
 
 fn fmt_dur(d: std::time::Duration) -> String {
@@ -2209,14 +2218,15 @@ impl Run<'_> {
                 let ws: Vec<f64> = nets.iter().map(|n| width(n)).collect(); if let Some(k) = ws.iter().position(|w| *w <= 0.0) { return Err(format!("{} has no track width: give width", nets[k])) }
                 let wof: std::collections::HashMap<String, f64> = nets.iter().cloned().zip(ws).collect(); let copper = board.layers.clone();
                 let stands: Vec<kr::Item> = board.items.iter().filter(|i| matches!(i.kind, kr::Kind::Pad | kr::Kind::Via) && self.vacated.iter().any(|v| v.0 == i.net)).cloned().collect();
-                let route_limit = self.timeouts.route.min(self.deadline.saturating_duration_since(std::time::Instant::now()));
-                if route_limit.is_zero() { return Err(format!("kicad_edit timed out after {} before board routing", fmt_dur(self.timeouts.total))) }
-                // the route's time budget (seconds; default 210, at most 300, bounded by route_limit): when it runs out, the copper
-                // routed by then is committed and the rest named, so a long job is never lost whole (the 2026-11-23 run's first
-                // route call ran past the limit and saved nothing)
-                let budget = op["budget"].as_f64().unwrap_or(210.0).clamp(0.0, 300.0);
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs_f64(budget).min(route_limit);
-                type Res = Vec<(String, Result<kr::Routed, (kr::Routed, String)>)>;
+                let left = self.deadline.saturating_duration_since(std::time::Instant::now());
+                if left.is_zero() { return Err(format!("kicad_edit timed out after {} before board routing", fmt_dur(self.timeouts.total))) }
+                // the route's time budget (`route_budget`: an explicit budget, at most 300 s or timeouts.route, else timeouts.route; bounded
+                // by what the call has left): when it runs out, the copper routed by then is committed and the rest named, so a long job is
+                // never lost whole (the 2026-11-23 run's first route call ran past the limit and saved nothing)
+                let route_limit = route_budget(op["budget"].as_f64(), self.timeouts.route, left);
+                let deadline = std::time::Instant::now() + route_limit;
+                // (each net's answer, and whether the time budget, not the search, ended it)
+                type Res = Vec<(String, Result<kr::Routed, (kr::Routed, String)>, bool)>;
                 let (res, wof, budgeted, unrouted) = tokio::time::timeout(route_limit + std::time::Duration::from_secs(5), tokio::task::spawn_blocking(move || { let mut order = nets; let all = order.clone();
                     let mut best: Option<Res> = None; let mut budgeted = false; let mut attempted: std::collections::HashSet<String> = Default::default();
                     let out_of = |d: Option<std::time::Instant>| d.map_or(false, |d| std::time::Instant::now() >= d);
@@ -2230,7 +2240,7 @@ impl Run<'_> {
                             attempted.insert(n.clone());
                             let snap = b.clone(); let o = kr::Opts { width: wof[n], layers: layers.clone(), vias, via, planes: false, deadline: Some(deadline), steps: None };
                             let r = match kr::route_net(&mut b, n, &o) { Err(_) if layers.is_empty() && b.planes != 0 => { b = snap; kr::route_net(&mut b, n, &kr::Opts { planes: true, ..o }) } r => r };
-                            res.push((n.clone(), r));
+                            let timed = r.is_err() && out_of(Some(deadline)); res.push((n.clone(), r, timed));
                             if out_of(Some(deadline)) { cut = true; break }
                         }
                         let n = res.iter().filter(|x| x.1.is_err()).count();
@@ -2245,7 +2255,8 @@ impl Run<'_> {
                     .map_err(|_| format!("board routing timed out after {} (try routing fewer nets per kicad_edit call)", fmt_dur(route_limit)))?
                     .map_err(|e| format!("the router stopped: {e}"))?;
                 let (mut items, mut routed, mut failed) = (vec![], vec![], vec![]); self.touched.extend(wof.keys().cloned());
-                for (net, r) in res { let (r, why) = match r { Ok(r) => (r, None), Err((r, e)) => (r, Some(e)) };
+                let timed: Vec<String> = res.iter().filter(|x| x.2).map(|x| x.0.clone()).collect();
+                for (net, r, _) in res { let (r, why) = match r { Ok(r) => (r, None), Err((r, e)) => (r, Some(e)) };
                     for (a, z, l) in &r.tracks { items.push(json!({"@type": format!("{BT}Track"), "start": to_xy(a.0, a.1), "end": to_xy(z.0, z.1), "width": {"value_nm": nm(wof[&net])}, "layer": layer_enum(&copper[*l]), "net": {"name": net}})) }
                     for (p, s) in &r.vias { let (a, z) = (layer_enum(&copper[s.from]), layer_enum(&copper[s.to]));
                         // like one of the board's own vias of that kind where it has one (its filling, capping and tenting), else a plain one
@@ -2257,7 +2268,7 @@ impl Run<'_> {
                     // where it went (the viewer's Follow brings itself there; the person reads it as the extent of the new copper)
                     { let mut b = [f64::MAX, f64::MAX, f64::MIN, f64::MIN]; for (a, z, _) in &r.tracks { for p in [a, z] { b = [b[0].min(p.0), b[1].min(p.1), b[2].max(p.0), b[3].max(p.1)] } } for (p, _) in &r.vias { b = [b[0].min(p.0), b[1].min(p.1), b[2].max(p.0), b[3].max(p.1)] }
                       if b[0] <= b[2] { row["box"] = json!([b[0], b[1], b[2], b[3]]) } }
-                    match why { None => routed.push(row), Some(e) => failed.push(json!({"net": net, "why": e})) } }
+                    match why { None => routed.push(row), Some(e) => { let mut f = json!({"net": net, "why": e}); if timed.contains(&net) { f["budgeted"] = json!(true) } failed.push(f) } } }
                 // a part's nets (its pads moved: a footprint was exchanged): what is left of an old track past where it still joins something is
                 // cut back to there, or taken away when it joins nothing (KiCad calls it a dangling track)
                 let mut trimmed = 0usize;
@@ -2330,7 +2341,10 @@ impl Run<'_> {
                     let ft = failed.len();
                     if ft > CAP_ITEMS { failed.truncate(CAP_ITEMS); out["failed"] = json!(failed); out["failed_total"] = json!(ft); out["failed_truncated"] = json!(ft - CAP_ITEMS); } else { out["failed"] = json!(failed) }
                 }
-                if budgeted { out["budgeted"] = json!(true); if !unrouted.is_empty() { out["unrouted"] = json!(unrouted); out["note"] = json!("the time budget ran out: the nets in `unrouted` were not routed; the copper routed is kept and saved. Send the same op again for those nets (ripup: false keeps what is there).") } }
+                if budgeted || !timed.is_empty() { out["budgeted"] = json!(true); out["budget_s"] = json!((route_limit.as_secs_f64() * 10.0).round() / 10.0);
+                    let stopped = if timed.is_empty() { String::new() } else { format!(" {} stopped by it (`budgeted` in `failed`) were not proven unroutable;", timed.join(", ")) };
+                    if !unrouted.is_empty() { out["unrouted"] = json!(unrouted); out["note"] = json!(format!("the time budget ({}) ran out:{stopped} the nets in `unrouted` were not routed; the copper routed is kept and saved. Send the same op again for those nets (ripup: false keeps what is there), or give a larger budget.", fmt_dur(route_limit))) }
+                    else if !timed.is_empty() { out["note"] = json!(format!("the time budget ({}) ran out:{stopped} the copper routed is kept and saved. Send the same op again for them (ripup: false keeps what is there), or give a larger budget.", fmt_dur(route_limit))) } }
                 Ok(out)
             }
             // Check.kedit: a dry run of planned copper against the board's own numbers (kroute::check_item): what it would violate,
@@ -3617,6 +3631,22 @@ mod tests {
         library_free(&mut clean, "drc");
         assert_eq!(clean["violations"].as_array().unwrap().len(), 1, "nothing of the board's own findings goes");
     }
+    /// Route.budget: an explicit budget wins over the default route limit (it was capped at 60 s before), clamped to 300 s (or to a
+    /// longer configured route limit) and to what the call has left; without one, the default limit.
+    #[test] fn an_explicit_route_budget_wins_over_the_default_limit() {
+        let s = std::time::Duration::from_secs;
+        assert_eq!(route_budget(Some(150.0), s(60), s(200)), s(150));
+        assert_eq!(route_budget(None, s(60), s(200)), s(60));
+        assert_eq!(route_budget(Some(10.0), s(60), s(200)), s(10));
+        assert_eq!(route_budget(Some(400.0), s(60), s(1000)), s(300));
+        assert_eq!(route_budget(Some(150.0), s(60), s(100)), s(100));
+        assert_eq!(route_budget(Some(-3.0), s(60), s(100)), s(0)); assert_eq!(route_budget(Some(f64::NAN), s(60), s(100)), s(0));
+        // a route limit configured past 300 s (BACKPLANE_KEDIT_ROUTE_TIMEOUT_SECS) is not lowered by an explicit budget
+        assert_eq!(route_budget(Some(600.0), s(900), s(1800)), s(600)); assert_eq!(route_budget(Some(1200.0), s(900), s(1800)), s(900));
+        assert_eq!(route_budget(None, s(900), s(500)), s(500));
+        // a route limit lowered below 60 s is the limit without a budget only: an explicit budget still wins, bounded by what total leaves
+        assert_eq!(route_budget(Some(150.0), s(20), s(200)), s(150)); assert_eq!(route_budget(None, s(20), s(200)), s(20));
+    }
     /// Route.budget: a long job answers with its finished copper instead of being killed whole (the 2026-11-23 run's first route call
     /// ran past the tool limit and saved nothing). A budget of 0 is out at once, deterministically: the net is named `unrouted`, the
     /// answer says `budgeted`, and nothing was created.
@@ -3627,7 +3657,7 @@ mod tests {
         assert_eq!(r["budgeted"], json!(true), "{out}");
         assert_eq!(r["unrouted"], json!(["GND"]));
         assert_eq!(r["routed"], json!([]));
-        assert!(r["note"].as_str().unwrap().contains("budget ran out"), "{}", r["note"]);
+        assert!(r["note"].as_str().unwrap().contains("time budget (0.00 s) ran out"), "{}", r["note"]); assert_eq!(r["budget_s"], json!(0.0));
         assert!(!names(&f).iter().any(|n| n == "BeginCommit" || n == "CreateItems" || n == "SaveDocument"), "a budget cut before the first net creates nothing: {:?}", names(&f));
     }
     /// Check.kedit: a planned track's clearances answered against the board's own numbers, before anything is created.

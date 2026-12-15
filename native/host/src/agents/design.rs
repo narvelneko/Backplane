@@ -240,6 +240,7 @@ impl Agents {
             fn exists(&self, path: &str) -> Option<bool> { Some(std::path::Path::new(&kc::route(path)).symlink_metadata().is_ok()) }
             fn routed(&self, path: &str) -> String { kc::route(path) }
             fn make_dir(&self, dir: &str) { let _ = std::fs::create_dir_all(kc::route(dir)); }
+            fn raw_commit_open(&self) -> bool { let pro = format!("{}|", crate::files::kicad::ipc::pro_of(self.path)); open_commits().lock().unwrap().iter().any(|k| k.starts_with(&pro)) }
         }
         let path = a["path"].as_str().unwrap_or("");
         if !crate::plat::fs::is_abs(path) { return fail("path must be the absolute path of the board (.kicad_pcb) or schematic (.kicad_sch) to edit") }

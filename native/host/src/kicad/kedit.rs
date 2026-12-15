@@ -115,6 +115,8 @@ fn ipc_timed_out(e: &str) -> bool {
     e.contains("timed out") || e.contains("KiCad did not answer")
 }
 
+/// How `Run::drop_stale` words a drop that was done.
+const DROPPED: &str = "It was dropped (EndCommit CMA_DROP)";
 fn fmt_dur(d: std::time::Duration) -> String {
     let s = d.as_secs_f64();
     if s >= 1.0 && (s - s.round()).abs() < 0.05 { format!("{} s", s.round() as u64) } else { format!("{s:.2} s") }
@@ -145,7 +147,34 @@ pub trait Call: Sync {
     fn routed(&self, path: &str) -> String { path.to_string() }
     /// A new sheet's folder, made before KiCad is to write the sheet's file there (KiCad makes one level at most).
     fn make_dir(&self, _dir: &str) {}
+    /// An agent's own commit (`kicad_ipc` BeginCommit) is open on this document's project: KiCad keys commits by client name, which it
+    /// may share with this edit, so a commit KiCad says is in progress may be that one and is never dropped blind.
+    fn raw_commit_open(&self) -> bool { false }
 }
+/// A BeginCommit whose outcome is unknown: it timed out or its connection went after it was sent, so KiCad may still open the commit,
+/// later, under the hub's client name (Kestrel report 03: the first library placement on a cold KiCad blocks it for ~40 s). Not a
+/// refusal of KiCad's ("KiCad answered ..."), a request never sent (past the deadline, a dial that failed, a route refused) or a KiCad
+/// that is gone (nothing of it is left open, and a request to it would start a new one).
+pub fn begin_unknown(e: &str) -> bool {
+    const NOT_SENT: &[&str] = &["KiCad answered ", " before IPC call ", "dial ipc://", "was not sent", "no longer", "since been replaced", "exited and its stale session", "actor is not running", "actor stopped"];
+    const UNKNOWN: &[&str] = &["timed out", "outcome unknown", "did not answer", "no reply", "closed the connection", "connection closed", "connection failed"];
+    !NOT_SENT.iter().any(|w| e.contains(w)) && UNKNOWN.iter().any(|w| e.contains(w))
+}
+/// The kicad_edit calls of this hub with a commit open or being opened, per KiCad editor (project and board or schematic): KiCad keeps one
+/// commit per client name per editor, and headless every call of the hub shares one (`backplane-<pid>`), so a commit left open there is
+/// dropped blind (EndCommit CMA_DROP takes no id) only while no other call of the hub can hold it.
+fn live_commits() -> &'static std::sync::Mutex<std::collections::HashMap<String, usize>> {
+    static L: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, usize>>> = std::sync::OnceLock::new();
+    L.get_or_init(Default::default)
+}
+/// One call's place in `live_commits`, given up when the call ends.
+struct Live(String);
+impl Live {
+    fn new(key: String) -> Live { *live_commits().lock().unwrap().entry(key.clone()).or_default() += 1; Live(key) }
+    /// Whether this call is the only one of the hub on its editor.
+    fn alone(&self) -> bool { live_commits().lock().unwrap().get(&self.0).copied().unwrap_or(0) <= 1 }
+}
+impl Drop for Live { fn drop(&mut self) { let mut m = live_commits().lock().unwrap(); if let Some(n) = m.get_mut(&self.0) { *n = n.saturating_sub(1); if *n == 0 { m.remove(&self.0); } } } }
 /// KiCad's task gate (a check or refill is running: AS_BUSY "a task is running: ...") is waited out, asked again every BUSY_STEP for at most
 /// BUSY_WAIT, so a check that happens to run does not fail a whole edit. Any other refusal (an open dialog, which the answer names) is the answer.
 pub const BUSY_STEP: std::time::Duration = std::time::Duration::from_millis(250);
@@ -215,6 +244,7 @@ impl Call for Patient<'_> {
     fn exists(&self, path: &str) -> Option<bool> { self.c.exists(path) }
     fn routed(&self, path: &str) -> String { self.c.routed(path) }
     fn make_dir(&self, dir: &str) { self.c.make_dir(dir) }
+    fn raw_commit_open(&self) -> bool { self.c.raw_commit_open() }
 }
 /// A route's net name against a board net: as written, or a root-sheet net without its sheet's "/" ("N1" for "/N1", the name the
 /// person and the schematic's label give it).
@@ -1516,7 +1546,9 @@ struct Run<'a> { c: &'a dyn Call, path: String, doc: Value, board: bool, closed:
     /// Schematic `add` quality tracking for wall-of-labels lint.
     sch_added: bool, symbols_added: usize, pin_stubs_added: usize, explicit_wires_added: usize,
     /// Per-step timeouts and overall wall-clock deadline for this `kicad_edit` call.
-    timeouts: Timeouts, deadline: std::time::Instant }
+    timeouts: Timeouts, deadline: std::time::Instant,
+    /// This call's place among the hub's calls with a commit on its KiCad editor (`live_commits`), from its first BeginCommit.
+    live: Option<Live> }
 /// Rows a change answers with: what the items are now, so nothing is read again to check it.
 /// What `from_library` does next after KiCad answered "not found": wait for the library, ask once more at once, or give up (its words, or
 /// empty for KiCad's own "not found").
@@ -1645,8 +1677,46 @@ impl Run<'_> {
         Ok(self.items(&kind).await?.into_iter().filter(|(raw, sheet)| { let mut r = row(&kind, raw, true); if r.get("sheet").is_none() { if let Some(h) = human.get(&sheet.to_string()) { r["sheet"] = json!(h) } } matches(sel, &r) }).collect())
     }
     async fn begin(&mut self) -> Result<(), String> {
-        if self.commit.is_none() { self.commit = Some(self.c.call(&format!("{C}BeginCommit"), json!({"header": self.header(&Value::Null)})).await?["id"].clone()) }
+        if self.commit.is_none() { self.commit = Some(self.begin_commit().await?) }
         self.wrote = true; self.cache.clear(); Ok(())
+    }
+    /// BeginCommit, its id; never a commit left open in KiCad under the hub's client (Kestrel report 03). One whose outcome is unknown
+    /// (`begin_unknown`) is followed by a CMA_DROP, which KiCad takes after it: what it opens late is dropped. KiCad's "already has a commit in
+    /// progress" with no commit of this call's open is a commit an earlier edit left so: dropped and begun once more, when nothing else of the
+    /// hub's can hold it (`Live::alone`, `raw_commit_open`: the one writer per document is this call, and headless or not it is the only
+    /// commit of the hub's on this editor). Each error says what was done.
+    async fn begin_commit(&mut self) -> Result<Value, String> {
+        let key = { let routed = self.c.routed(&self.path); let pro = super::ipc::pro_of(&routed);
+            format!("{}|{}", if pro.is_empty() { std::path::Path::new(&routed).parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or(routed.clone()) } else { pro }, if self.board { "pcb" } else { "sch" }) };
+        if self.live.is_none() { self.live = Some(Live::new(key)) }
+        let msg = json!({"header": self.header(&Value::Null)});
+        let e = match self.c.call(&format!("{C}BeginCommit"), msg.clone()).await { Ok(r) => return Ok(r["id"].clone()), Err(e) => e };
+        if begin_unknown(&e) { return Err(format!("{e}. {}", self.drop_stale(false).await)) }
+        if !e.contains("already has a commit in progress") || self.commit.is_some() { return Err(e) }
+        let dropped = self.drop_stale(true).await;
+        if !dropped.starts_with(DROPPED) { return Err(format!("{e}. {dropped}")) }
+        match self.c.call(&format!("{C}BeginCommit"), msg).await {
+            Ok(r) => Ok(r["id"].clone()),
+            Err(e2) if begin_unknown(&e2) => Err(format!("{e}. {dropped}, but BeginCommit again: {e2}. {}", self.drop_stale(false).await)),
+            Err(e2) => Err(format!("{e}. {dropped}, but BeginCommit again: {e2}")),
+        }
+    }
+    /// EndCommit CMA_DROP with no id (KiCad drops whatever this client has open in the editor), within the cleanup bound, when no other
+    /// call of the hub can hold that commit: what was done, in words. `stale`: KiCad said a commit is in progress (else: a BeginCommit's
+    /// outcome is unknown).
+    async fn drop_stale(&mut self, stale: bool) -> String {
+        let what = if stale { "the commit KiCad has open under this hub's client" } else { "any commit this BeginCommit opens late" };
+        if !self.live.as_ref().map_or(true, Live::alone) || self.c.raw_commit_open() {
+            return format!("{what} was not dropped: another edit of this hub has a commit open on this document's KiCad and could own it; send this edit again once that one has ended")
+        }
+        let ty = format!("{C}EndCommit"); let end = self.c.call(&ty, json!({"header": self.header(&Value::Null), "action": "CMA_DROP"}));
+        match tokio::time::timeout(self.timeouts.cleanup, end).await {
+            Ok(Ok(_)) if stale => format!("{DROPPED}: an earlier edit that failed had left it open, and its changes were never saved"),
+            Ok(Ok(_)) => "The commit it opened was dropped (EndCommit CMA_DROP): nothing of this edit is left open in KiCad".into(),
+            Ok(Err(d)) if d.contains("does not has a commit") || d.contains("does not have a commit") => if stale { format!("{what} had ended meanwhile") } else { "No commit was left open in KiCad (a CMA_DROP found none)".into() },
+            Ok(Err(d)) => format!("A CMA_DROP of {what} failed ({d}); if the next edit says a commit is in progress, it is dropped then"),
+            Err(_) => format!("A CMA_DROP of {what} was sent and KiCad did not answer it within {} either: KiCad takes it after the BeginCommit, so nothing is left open", fmt_dur(self.timeouts.cleanup)),
+        }
     }
     async fn end(&mut self, action: &str, message: &str) -> Result<(), String> {
         let Some(id) = self.commit.take() else { return Ok(()) };
@@ -1666,7 +1736,7 @@ impl Run<'_> {
             if std::time::Instant::now() >= lib_deadline {
                 return Err(format!("library load for `{nick}` timed out after {}", fmt_dur(self.timeouts.lib_wait)));
             }
-            let id = self.c.call(&format!("{C}BeginCommit"), json!({"header": self.header(&Value::Null)})).await?["id"].clone();
+            let id = self.begin_commit().await?;
             let made = self.c.call(ty, msg.clone()).await;
             self.c.call(&format!("{C}EndCommit"), json!({"header": self.header(&Value::Null), "id": id, "action": "CMA_DROP"})).await?;
             let e = match made { Ok(v) => return Ok(v["item"].clone()), Err(e) if e.contains("not found") => e, Err(e) => return Err(e) };
@@ -2702,7 +2772,7 @@ pub async fn run_with_timeouts_err(
             .map_err(|e| batch::RunError::plain(if ipc_timed_out(&e) { format!("document open: {e}") } else { e }))?
     };
     let mut r = Run { c, path: path.to_string(), expect: vec![], deferred: 0, refill_all: false, sch_added: false, symbols_added: 0, pin_stubs_added: 0, explicit_wires_added: 0, planned: Default::default(), added: vec![], lib_kicked: false, pwr: None, touched: vec![], touch_all: false, vacated: vec![], field_fixes: c.caps().iter().any(|x| x == FIELD_FIXES), only: vec![], lib_step: std::time::Duration::from_millis(if cfg!(test) { 1 } else { 500 }), board, closed: false, doc, commit: None, sheets: None, refill: vec![], wrote: false, cache: Default::default(),
-        message: a["message"].as_str().unwrap_or("kicad_edit").to_string(), split_state: batch::SplitState::None, ambiguous_retained: vec![], templates: Default::default(), timeouts: timeouts.clone(), deadline,
+        message: a["message"].as_str().unwrap_or("kicad_edit").to_string(), split_state: batch::SplitState::None, ambiguous_retained: vec![], templates: Default::default(), timeouts: timeouts.clone(), deadline, live: None,
         dir: std::path::Path::new(path).parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default(), new_sheets: vec![] };
     // KiCad's own check before the edit, so the answer can say what the edit added to it (check: false leaves it out)
     let will_save = writes(&a["ops"]) && ops.iter().any(|o| !matches!(verb(o), "find" | "reload_library" | "revert" | "close" | ""));
@@ -3265,6 +3335,48 @@ mod tests {
     fn go(f: &Fake, a: Value) -> Result<Value, String> { go_on(f, "/p/b.kicad_pcb", a) }
     fn go_on(f: &Fake, path: &str, a: Value) -> Result<Value, String> { tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap().block_on(run(f, path, &a)) }
 
+    /// KiCad's BeginCommit answering `errs` in turn, then as `Fake` does; `raw`: an agent's own kicad_ipc commit is open on the project.
+    struct Begins { base: Fake, errs: Mutex<Vec<&'static str>>, raw: bool }
+    impl Call for Begins {
+        fn call<'a>(&'a self, ty: &'a str, msg: Value) -> Fut<'a> { Box::pin(async move {
+            if ty.ends_with("BeginCommit") { let e = { let mut v = self.errs.lock().unwrap(); (!v.is_empty()).then(|| v.remove(0)) }; if let Some(e) = e { self.base.log.lock().unwrap().push(("BeginCommit".into(), msg)); return Err(e.to_string()) } }
+            self.base.call(ty, msg).await }) }
+        fn raw_commit_open(&self) -> bool { self.raw }
+    }
+    /// Kestrel report 03: a BeginCommit that timed out is followed by a drop, so what KiCad opens late is not left open; a commit an earlier
+    /// edit left open under the hub's client is dropped and the commit begun again, unless another commit of the hub's could be that one.
+    #[test] fn no_commit_is_left_open_after_a_begin_commit_timed_out() {
+        const LATE: &str = "BeginCommit timed out (KiCad did not answer in 15 s; request outcome unknown if bytes reached KiCad) and a follow-up Ping failed (KiCad did not answer in 3 s); the headless KiCad process for b is still running and was marked unresponsive (not starting a duplicate server)";
+        const STALE: &str = "KiCad answered AS_BAD_REQUEST: the client backplane-1 already has a commit in progress";
+        let begins = |errs: Vec<&'static str>, raw: bool| Begins { base: fake(None), errs: Mutex::new(errs), raw };
+        let ends = |b: &Begins| -> Vec<Value> { b.base.log.lock().unwrap().iter().filter(|(t, _)| t == "EndCommit").map(|(_, m)| m.clone()).collect() };
+        let mv = json!({"ops": [{"move": "R1", "by": [1, 0]}]});
+        let rt = || tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap();
+        // timed out: the drop (no id) goes after it, and the answer says so
+        let b = begins(vec![LATE], false);
+        let e = rt().block_on(run(&b, "/p03a/b.kicad_pcb", &mv)).unwrap_err();
+        assert!(e.contains("timed out") && e.contains("was dropped (EndCommit CMA_DROP)") && e.contains("Nothing was saved"), "{e}");
+        assert_eq!(ends(&b).len(), 1); assert!(ends(&b)[0]["action"] == "CMA_DROP" && ends(&b)[0]["id"].is_null(), "{:?}", ends(&b));
+        // KiCad's own refusal opened nothing: no drop
+        let b = begins(vec!["KiCad answered AS_BAD_REQUEST: no"], false);
+        rt().block_on(run(&b, "/p03b/b.kicad_pcb", &mv)).unwrap_err(); assert!(ends(&b).is_empty());
+        // a stale commit: dropped, begun again, and the edit goes on
+        let b = begins(vec![STALE], false);
+        assert_eq!(rt().block_on(run(&b, "/p03c/b.kicad_pcb", &mv)).unwrap()["saved"], "/p03c/b.kicad_pcb");
+        assert_eq!(names(&b.base), ["GetOpenDocuments", "OpenDocument", "GetItems", "BeginCommit", "EndCommit", "BeginCommit", "UpdateItems", "EndCommit", "SaveDocument"]);
+        assert_eq!(ends(&b).iter().map(|m| m["action"].clone()).collect::<Vec<_>>(), [json!("CMA_DROP"), json!("CMA_COMMIT")]);
+        // an agent's own kicad_ipc commit, or another kicad_edit of the hub on the same editor, may be that commit: never dropped
+        let b = begins(vec![STALE], true);
+        let e = rt().block_on(run(&b, "/p03d/b.kicad_pcb", &mv)).unwrap_err();
+        assert!(e.contains("already has a commit in progress") && e.contains("was not dropped"), "{e}"); assert!(ends(&b).is_empty());
+        let other = Live::new("/p03e|pcb".into());
+        for errs in [vec![STALE], vec![LATE]] {
+            let b = begins(errs, false);
+            let e = rt().block_on(run(&b, "/p03e/b.kicad_pcb", &mv)).unwrap_err(); assert!(e.contains("was not dropped"), "{e}"); assert!(ends(&b).is_empty());
+        }
+        drop(other); assert!(!live_commits().lock().unwrap().contains_key("/p03e|pcb"), "a call's place is given up when it ends");
+        assert!(begin_unknown("IPC call BeginCommit timed out after 45 s") && !begin_unknown("kicad_edit timed out after 210 s before IPC call BeginCommit") && !begin_unknown(STALE));
+    }
     #[test] fn the_save_gate_and_kicads_task_gate_are_kept() {
         // the save gate's "nothing written" is not a save; a real save says what else it wrote
         let mut f = fake(None); f.save = json!({"not_saved": "KiCad says the document is not modified: nothing was written"});

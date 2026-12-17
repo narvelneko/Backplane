@@ -123,6 +123,16 @@ pub fn when(zone: &str, at: u64, now: u64) -> String {
 pub fn restart_cut(zone: &str, at: u64) -> String { format!("Backplane restarted at {} during this turn.", clock(zone, at)) }
 /// A thread at rest whose agent's background work a restart stopped (agents/mod.rs `recover`).
 pub fn restart_bg(zone: &str, at: u64, titles: &[String]) -> String { format!("Backplane restarted at {} and stopped this thread's background work: {}.", clock(zone, at), titles.join(", ")) }
+/// Claude Code cuts one MCP tool call at 60 s when `MCP_TOOL_TIMEOUT` is unset, and a long kicad_edit (a route, a plan_apply) runs past that:
+/// the hub's tools bound themselves (kicad_edit's `timeouts.total`), so every Claude child gets this allowance, on a named account, the CLI's
+/// own login and a person turn alike (#2545). Codex gets the same as `tool_timeout_sec` (codex.rs).
+pub const CLAUDE_MCP_TOOL_TIMEOUT: (&str, &str) = ("MCP_TOOL_TIMEOUT", "86400000");
+/// A Claude child's environment: the tool allowance, then `parts` in order (a later entry for the same variable wins).
+pub fn claude_env(parts: &[&[(String, String)]]) -> Vec<(String, String)> {
+    let mut env = vec![(CLAUDE_MCP_TOOL_TIMEOUT.0.to_string(), CLAUDE_MCP_TOOL_TIMEOUT.1.to_string())];
+    for p in parts { env.extend(p.iter().cloned()) }
+    env
+}
 /// Carry.cut
 pub const CARRY_CUT: &str = "If a tool call was running when it stopped, its result was lost, and what it started may still be running or have partly run: check its effect before running it again.";
 /// Rec.quote / Rec.unanswered: what went unanswered when the hub restarted.
@@ -244,6 +254,14 @@ pub fn rules_agent(block: &str, text: &str) -> String { if block.is_empty() { te
 
 #[cfg(test)]
 mod tests {
+    #[test] fn every_claude_child_gets_the_mcp_tool_allowance() {
+        let has = |e: &[(String, String)]| e.iter().any(|(k, v)| k == "MCP_TOOL_TIMEOUT" && v == "86400000");
+        assert!(has(&claude_env(&[])), "the CLI's own login and a person turn: Claude Code's 60 s default would cut a long kicad_edit");
+        let kicad = vec![("KICAD_X".to_string(), "1".to_string())];
+        let e = claude_env(&[&[], &kicad]); assert!(has(&e) && e.contains(&kicad[0]));
+        let acct = vec![("MCP_TOOL_TIMEOUT".to_string(), "5".to_string())];
+        assert_eq!(claude_env(&[&acct]).last().unwrap().1, "5", "an account's own value comes later and wins");
+    }
     #[test] fn claudes_mcp_key_is_in_a_private_file_not_argv() {
         let canary = "CANARY0123456789abcdef"; let url = format!("http://127.0.0.1:9/mcp/t1.2?k={canary}");
         let mut a = claude_args(&ArgsIn { model: "", session: "", runtime: "auto", interaction: "default", prompt: "P", dirs: &[], effort: "", think: false, plugins: &[], mcp_url: &url, mcp_json: "", disallowed: &[], speed: "" });
